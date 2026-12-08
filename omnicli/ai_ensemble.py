@@ -16,12 +16,18 @@ from omnicli import paths
 
 def synthesize(output_dir: Optional[str] = None):
     target_dir = Path(output_dir or os.getcwd()).resolve()
-    runs_dir = paths.omni_home() / "runs"
+    env_run_dir = os.environ.get("OMNICLI_RUN_DIR", "").strip()
+    runs_dir = Path(env_run_dir).expanduser() if env_run_dir else (paths.omni_home() / "runs")
 
     def read_run(name: str) -> str:
-        f = runs_dir / f"{name}.stdout"
-        if f.exists():
-            return f.read_text(encoding="utf-8", errors="replace").strip()
+        from omnicli import security
+        try:
+            f = security.resolve_within(runs_dir, f"{name}.stdout", reject_symlinks=True)
+            text, _trunc, _total = security.safe_read_text(f, max_bytes=2_000_000, reject_symlinks=True, allow_missing=True)
+            if text:
+                return text.strip()
+        except Exception:
+            pass
         return "(output not found)"
 
     muse_out = read_run("muse_audit")

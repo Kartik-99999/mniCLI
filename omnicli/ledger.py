@@ -29,7 +29,7 @@ import threading
 import time
 from typing import Dict, Iterable, List, Optional
 
-from omnicli import security
+from omnicli import security, storage
 from omnicli.paths import ledger_path, quota_resets_path, skill_outcomes_path, team_memory_path
 
 _lock = threading.Lock()
@@ -48,27 +48,34 @@ def record(entry: Dict) -> None:
 
 
 def read(since: float = 0.0, agent: Optional[str] = None, run_dir: Optional[str] = None) -> List[Dict]:
-    """All entries (oldest first), optionally filtered. Corrupt lines are skipped."""
+    """All entries (oldest first), optionally filtered. Corrupt lines and malformed entries are skipped."""
     path = ledger_path()
-    if not path.exists():
+    try:
+        text, _t, _s = security.safe_read_text(path, max_bytes=20_000_000, reject_symlinks=True, allow_missing=True)
+    except Exception:
         return []
     out: List[Dict] = []
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(e, dict) or e.get("ts", 0) < since:
-                continue
-            if agent and e.get("agent") != agent:
-                continue
-            if run_dir and e.get("run_dir") != run_dir:
-                continue
-            out.append(e)
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        try:
+            ts = float(e.get("ts", 0) or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts < since:
+            continue
+        if agent and e.get("agent") != agent:
+            continue
+        if run_dir and e.get("run_dir") != run_dir:
+            continue
+        out.append(e)
     return out
 
 
@@ -97,13 +104,24 @@ def summarize(entries: Iterable[Dict], key: str = "agent") -> Dict[str, Dict]:
     """Group entries by `key` -> {calls, ok, failed, seconds, est_tokens_in, est_tokens_out}."""
     groups: Dict[str, Dict] = {}
     for e in entries:
+        if not isinstance(e, dict):
+            continue
         g = groups.setdefault(str(e.get(key, "")), {"calls": 0, "ok": 0, "failed": 0, "seconds": 0.0,
                                                     "est_tokens_in": 0, "est_tokens_out": 0})
         g["calls"] += 1
         g["ok" if e.get("ok") else "failed"] += 1
-        g["seconds"] += float(e.get("duration_sec", 0) or 0)
-        g["est_tokens_in"] += int(e.get("est_tokens_in", 0) or 0)
-        g["est_tokens_out"] += int(e.get("est_tokens_out", 0) or 0)
+        try:
+            g["seconds"] += float(e.get("duration_sec", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        try:
+            g["est_tokens_in"] += int(e.get("est_tokens_in", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        try:
+            g["est_tokens_out"] += int(e.get("est_tokens_out", 0) or 0)
+        except (TypeError, ValueError):
+            pass
     return groups
 
 
@@ -117,23 +135,35 @@ def record_task_outcome(entry: Dict) -> None:
 
 def task_outcomes() -> List[Dict]:
     path = skill_outcomes_path()
-    if not path.exists():
+    try:
+        text, _t, _s = security.safe_read_text(path, max_bytes=10_000_000, reject_symlinks=True, allow_missing=True)
+    except Exception:
         return []
     latest = {}
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(item, dict) or not item.get("agent"):
-                    continue
-                key = (item.get("run_dir", ""), item.get("task_id", ""), item.get("round", 1))
-                if key not in latest or float(item.get("ts", 0) or 0) >= float(latest[key].get("ts", 0) or 0):
-                    latest[key] = item
-    except OSError:
-        return []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not item.get("agent"):
+            continue
+        try:
+            rnd = int(item.get("round", 1) or 1)
+        except (TypeError, ValueError):
+            rnd = 1
+        key = (str(item.get("run_dir", "") or ""), str(item.get("task_id", "") or ""), rnd)
+        try:
+            item_ts = float(item.get("ts", 0) or 0)
+        except (TypeError, ValueError):
+            item_ts = 0.0
+        try:
+            prev_ts = float(latest[key].get("ts", 0) or 0) if key in latest else -1.0
+        except (TypeError, ValueError):
+            prev_ts = 0.0
+        if key not in latest or item_ts >= prev_ts:
+            latest[key] = item
     return list(latest.values())
 
 
@@ -141,15 +171,22 @@ def skill_rankings(min_tasks: int = 1) -> List[Dict]:
     """Local per-category agent outcomes, best first within each category."""
     groups = {}
     for item in task_outcomes():
-        category, agent = item.get("category", "other"), item.get("agent", "")
+        category = str(item.get("category", "other") or "other")
+        agent = str(item.get("agent", "") or "")
         if category not in SKILL_CATEGORIES or not agent:
             continue
         group = groups.setdefault((category, agent), {"category": category, "agent": agent, "tasks": 0,
                                                        "first_try": 0, "revisions": 0, "seconds": 0.0})
         group["tasks"] += 1
         group["first_try"] += int(bool(item.get("approved_first_try")))
-        group["revisions"] += int(item.get("revisions", 0) or 0)
-        group["seconds"] += float(item.get("duration_sec", 0) or 0)
+        try:
+            group["revisions"] += int(item.get("revisions", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        try:
+            group["seconds"] += float(item.get("duration_sec", 0) or 0)
+        except (TypeError, ValueError):
+            pass
     rows = []
     for row in groups.values():
         if row["tasks"] < min_tasks:
@@ -172,41 +209,43 @@ def skill_recommendations(min_tasks: int = 3) -> Dict[str, Dict]:
 
 
 def record_quota_reset(agent: str, reset_at: float, reason: str = "") -> None:
-    """Remember the most recent plan-cap reset notice for one agent (with secrets redacted)."""
+    """Remember the most recent plan-cap reset notice for one agent (locked & redacted)."""
     try:
         path = quota_resets_path()
-        security.ensure_private_dir(path.parent, mode=0o700)
-        with security.file_lock(path):
+
+        def _update(current: Dict) -> None:
+            old = current.get(agent) if isinstance(current.get(agent), dict) else {}
             try:
-                current = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                current = {}
-            if not isinstance(current, dict):
-                current = {}
-            old = current.get(agent) or {}
-            if float(reset_at) >= float(old.get("reset_at", 0) or 0):
+                old_at = float(old.get("reset_at", 0) or 0)
+            except (TypeError, ValueError):
+                old_at = 0.0
+            if float(reset_at) >= old_at:
                 clean_reason = security.redact_secrets(str(reason or ""), redact_paths=True)[:240]
                 current[agent] = {
                     "reset_at": float(reset_at),
                     "reason": clean_reason,
                     "observed_at": time.time(),
                 }
-                security.atomic_write_json(path, current, mode=0o600, sort_keys=True, private_parent=True)
+
+        storage.update_json_locked(path, _update, sort_keys=True)
     except Exception:
         pass
 
 
 def active_quota_resets(now: Optional[float] = None) -> Dict[str, Dict]:
-    path = quota_resets_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    data, _warn = storage.read_json_object(quota_resets_path(), quarantine_corrupt=True)
     current = time.time() if now is None else float(now)
-    return {agent: item for agent, item in data.items()
-            if isinstance(item, dict) and float(item.get("reset_at", 0) or 0) > current}
+    active: Dict[str, Dict] = {}
+    for agent, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        try:
+            reset_at = float(item.get("reset_at", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if reset_at > current:
+            active[agent] = item
+    return active
 
 
 def sanitize_lesson(text: str) -> str:
@@ -238,7 +277,10 @@ def record_team_lesson(lesson: str, category: str = "other", source: str = "", p
         path = team_memory_path()
         security.ensure_private_dir(path.parent, mode=0o700)
         with security.file_lock(path):
-            known = {(row.get("project", ""), str(row.get("lesson", "")).lower()) for row in read_team_memory()}
+            known = {
+                (str(row.get("project") or ""), str(row.get("lesson", "")).lower())
+                for row in read_team_memory()
+            }
             if (proj, text.lower()) in known:
                 return
             security.append_jsonl_locked(path, item, mode=0o600, private_parent=True)
@@ -261,21 +303,21 @@ def read_team_memory(category: Optional[str] = None, project: Optional[str] = No
             scope = "project"
         if scope != "global":
             scope_project = _project_key(project)
-    items = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not (isinstance(row, dict) and row.get("lesson")):
-                    continue
-                if category and row.get("category") != category:
-                    continue
-                if scope_project is not None and row.get("project", "") != scope_project:
-                    continue
-                items.append(row)
-    except OSError:
+        text, _t, _s = security.safe_read_text(path, max_bytes=5_000_000, reject_symlinks=True, allow_missing=True)
+    except Exception:
         return []
+    items = []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(row, dict) and row.get("lesson")):
+            continue
+        if category and row.get("category") != category:
+            continue
+        if scope_project is not None and row.get("project", "") != scope_project:
+            continue
+        items.append(row)
     return items

@@ -3,7 +3,7 @@
 import json
 import re
 
-from omnicli import security, settings
+from omnicli import security, settings, storage
 from omnicli.paths import profiles_path
 
 PROFILE_KEYS = tuple(settings.SCHEMA)
@@ -26,12 +26,15 @@ def load_all():
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as ex:
+        text, _t, _s = security.safe_read_text(path, max_bytes=2_000_000, reject_symlinks=True, allow_missing=True)
+        if not text.strip():
+            return {}
+        data = json.loads(text)
+    except (OSError, ValueError, security.SecurityError) as ex:
         raise ProfileError("could not read profiles.json: {}".format(ex))
     if not isinstance(data, dict):
         raise ProfileError("profiles.json must contain a JSON object")
-    return data
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
 
 
 def _save_all(data):
@@ -41,10 +44,15 @@ def _save_all(data):
 
 def save(name):
     name = _name(name)
-    data = load_all()
-    data[name] = {key: settings.get(key) for key in PROFILE_KEYS}
-    _save_all(data)
-    return data[name]
+    path = profiles_path()
+    current_settings = settings.load()
+    snapshot = {key: current_settings.get(key) for key in PROFILE_KEYS}
+    security.ensure_private_dir(path.parent, mode=0o700)
+    with security.file_lock(path):
+        data = load_all()
+        data[name] = snapshot
+        _save_all(data)
+        return data[name]
 
 
 def get(name):
@@ -58,22 +66,47 @@ def get(name):
 
 def apply(name):
     values = get(name)
+    validated = {}
     for key, value in values.items():
         if settings.SCHEMA[key][0] is dict:
-            settings.unset(key)
+            if value is not None and not isinstance(value, dict):
+                raise ProfileError("invalid setting '{}' in profile '{}': expected object".format(key, name))
+            clean_map = {}
             if isinstance(value, dict):
                 for agent, setting in value.items():
-                    settings.set_value("{}.{}".format(key, agent), setting)
+                    try:
+                        clean_map[str(agent)] = settings.coerce("{}.{}".format(key, agent), setting)
+                    except settings.SettingsError as ex:
+                        raise ProfileError("invalid setting '{}.{}' in profile '{}': {}".format(key, agent, name, ex))
+            validated[key] = clean_map
         else:
-            settings.set_value(key, value)
-    return values
+            try:
+                validated[key] = settings.coerce(key, value)
+            except settings.SettingsError as ex:
+                raise ProfileError("invalid setting '{}' in profile '{}': {}".format(key, name, ex))
+
+    def _apply_tx(cfg_data):
+        for key, val in validated.items():
+            if val:
+                cfg_data[key] = val
+            elif settings.SCHEMA[key][0] is dict:
+                cfg_data.pop(key, None)
+            else:
+                cfg_data[key] = val
+        return validated
+
+    return storage.update_json_locked(settings.settings_path(), _apply_tx)
 
 
 def delete(name):
     name = _name(name)
-    data = load_all()
-    if name not in data:
+    path = profiles_path()
+    if not path.exists():
         return False
-    del data[name]
-    _save_all(data)
-    return True
+    with security.file_lock(path):
+        data = load_all()
+        if name not in data:
+            return False
+        del data[name]
+        _save_all(data)
+        return True

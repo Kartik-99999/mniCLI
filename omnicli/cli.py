@@ -6,9 +6,10 @@ Connects all command-line tools on the device to complete projects from a single
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from omnicli import __version__
 from omnicli.engine import ExecutionEngine
@@ -138,8 +139,174 @@ def handle_chain(args, scanner: CliScanner):
     return 0 if result.success else 1
 
 
+_TOML_ESC_MAP = {
+    '"': '"',
+    "\\": "\\",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_TOML_ESC_RE = re.compile(r'\\(["\\bfnrt]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})')
+
+
+def _decode_toml_basic_str(raw_inner: str) -> str:
+    def _sub(match: re.Match) -> str:
+        tok = match.group(1)
+        if tok in _TOML_ESC_MAP:
+            return _TOML_ESC_MAP[tok]
+        return chr(int(tok[1:], 16))
+
+    return _TOML_ESC_RE.sub(_sub, raw_inner)
+
+
+def _split_toml_top_level(inner: str) -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    q = ""
+    depth = 0
+    esc = False
+    for ch in inner:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and q == '"':
+            buf.append(ch)
+            esc = True
+            continue
+        if q:
+            buf.append(ch)
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            buf.append(ch)
+        elif ch in ("[", "{"):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("]", "}"):
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_toml_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if s in ("true", "false"):
+        return s == "true"
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return _decode_toml_basic_str(s[1:-1])
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1]
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        return [_parse_toml_scalar(p) for p in _split_toml_top_level(inner)] if inner else []
+    if s.startswith("{") and s.endswith("}"):
+        obj: Dict[str, Any] = {}
+        inner = s[1:-1].strip()
+        if inner:
+            for part in _split_toml_top_level(inner):
+                k, _, v = part.partition("=")
+                k_clean = k.strip().strip('"').strip("'")
+                if k_clean:
+                    obj[k_clean] = _parse_toml_scalar(v)
+        return obj
+    try:
+        return int(s, 0)
+    except ValueError:
+        try:
+            return float(s)
+        except ValueError:
+            return s
+
+
+def _strip_toml_comment(line: str) -> str:
+    q = ""
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and q == '"':
+            esc = True
+            continue
+        if q:
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _load_toml(content: str) -> Dict[str, Any]:
+    """Load TOML via stdlib tomllib (3.11+), tomli, or pure Python 3.9 pipeline subset fallback."""
+    try:
+        import tomllib
+        return tomllib.loads(content)
+    except ImportError:
+        try:
+            import tomli
+            return tomli.loads(content)
+        except ImportError:
+            pass
+
+    root: Dict[str, Any] = {}
+    target: Dict[str, Any] = root
+    for raw_line in content.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            path_parts = [p.strip().strip('"').strip("'") for p in line[2:-2].split(".")]
+            cur = root
+            for part in path_parts[:-1]:
+                nxt = cur.setdefault(part, {})
+                if isinstance(nxt, list):
+                    nxt = nxt[-1]
+                cur = nxt
+            arr = cur.setdefault(path_parts[-1], [])
+            new_item: Dict[str, Any] = {}
+            arr.append(new_item)
+            target = new_item
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            path_parts = [p.strip().strip('"').strip("'") for p in line[1:-1].split(".")]
+            cur = root
+            for part in path_parts:
+                nxt = cur.setdefault(part, {})
+                if isinstance(nxt, list):
+                    nxt = nxt[-1]
+                cur = nxt
+            target = cur
+            continue
+        if "=" in line:
+            k_raw, _, v_raw = line.partition("=")
+            key_parts = [p.strip().strip('"').strip("'") for p in k_raw.split(".")]
+            cur = target
+            for part in key_parts[:-1]:
+                cur = cur.setdefault(part, {})
+            cur[key_parts[-1]] = _parse_toml_scalar(v_raw)
+    return root
+
+
 def handle_run(args, scanner: CliScanner):
-    """Runs a pipeline definition file (JSON/YAML/TOML)."""
+    """Runs a pipeline definition file (JSON/TOML)."""
     file_path = Path(args.file).resolve()
     if not file_path.exists():
         print(f"{c_red('Error:')} Pipeline file not found: {file_path}")
@@ -150,8 +317,7 @@ def handle_run(args, scanner: CliScanner):
         if file_path.suffix in [".json"]:
             data = json.loads(content)
         elif file_path.suffix in [".toml"]:
-            import tomllib
-            data = tomllib.loads(content)
+            data = _load_toml(content)
         else:
             # Fallback json parse
             data = json.loads(content)

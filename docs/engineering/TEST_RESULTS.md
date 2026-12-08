@@ -52,3 +52,24 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`independent_reviewer`:** **PASS** (verified all final M1 hunks, Python 3.9.6 stdlib-only compliance, `review --image` atomic `0o600`/symlink guard, `atomic_write_text(..., root=...)` containment).
 - **`red_team_specialist`:** **PASS** (verified closure of bundled/colon/attached-path flag bypasses in `safecmd.py`, pre-mkdir parent symlink check, mixed-case proxy/PATH `step.env` filtering, Markdown code-span/table-cell/link escaping, and byte-exact `<script>{}</script>` CSP hash parity in `office.py`).
+
+---
+
+## M2 — Runtime Reliability & Execution Engine (`runtime_proc.py`, `dag.py`, `storage.py`, `tests/test_runtime.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M2-Edit)
+
+- **Command:** `PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 586 tests in 67.978s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `542` baseline tests + `27` M1 tests (`tests/test_security.py`) + `17` new M2 runtime/concurrency/DAG/storage tests (`tests/test_runtime.py`).
+
+### 2. Targeted Syntax & Inner-Sandbox Checks (Post-Final-M2-Edit)
+
+- **Syntax Compile:** `/Library/Developer/CommandLineTools/usr/bin/python3 -m compileall -q omnicli tests` -> exit `0`
+- **Targeted M2 Suite:** `tests.test_runtime` -> `Ran 17 tests in 4.184s` -> **`OK`** (`0` failed/errors/skipped) inside standard sandbox as well as host run.
+
+### 3. Independent Review Gates
+
+- **`systems_concurrency_engineer`:** **PASS** (verified per-`Popen` `_proc_lock` reap/killpg serialization, `_unregister_once()` ordering, shared self-pipe `CancelToken` wakeup without byte stealing, `dag.py`/`engine.py` exception unwind & `{prev}` disambiguation, `storage.py` `flock` + corruption quarantine, and `cli.py` Python 3.9 TOML fallback).
+- **`independent_reviewer`:** **PASS** (verified zero remaining blockers across all M2 files and strict Python 3.9 stdlib-only compliance).

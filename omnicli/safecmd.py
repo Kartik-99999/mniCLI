@@ -33,7 +33,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -41,7 +40,7 @@ import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from omnicli import security
+from omnicli import runtime_proc, security
 
 TEST_MODULES = {"unittest", "pytest", "py_compile", "compileall", "doctest"}
 # modules that install, serve, fetch or execute code from their arguments: refused even at plan time
@@ -558,67 +557,44 @@ def sandbox_argv(cmd: str, project_dir) -> Optional[List[str]]:
 # --------------------------------------------------------------------------- execution (no shell)
 
 def _kill_proc_group(p: subprocess.Popen) -> None:
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            p.kill()
-        except OSError:
-            pass
-    try:
-        p.wait(timeout=1.0)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+    runtime_proc.terminate_process_group(p, grace=0.5, force_kill=True)
 
 
-def _run_pipeline(pipe: Pipeline, cwd: Path, env, prefix: Optional[List[str]], deadline: float) -> Tuple[int, str]:
-    """Run one pipeline (a | b | c) without a shell. stderr goes to a temp file so no pipe can deadlock."""
-    procs: List[subprocess.Popen] = []
-    errfile = tempfile.TemporaryFile(mode="w+")
-    prev_stdout = subprocess.DEVNULL
-    try:
-        search_path = (env or {}).get("PATH")
-        for n, seg in enumerate(pipe.segs):
-            exe = shutil.which(seg.argv[0], path=search_path)
-            if not exe and env is None:
-                exe = shutil.which(seg.argv[0])
-            if not exe:
-                for earlier in procs:
-                    _kill_proc_group(earlier)
-                return 127, f"{seg.argv[0]}: command not found"
-            last = n == len(pipe.segs) - 1
-            stdout = subprocess.DEVNULL if seg.out_null else subprocess.PIPE
-            stderr = subprocess.DEVNULL if seg.err_null else (subprocess.STDOUT if seg.err_to_out else errfile)
-            p = subprocess.Popen(
-                (prefix or []) + [exe] + seg.argv[1:],
-                cwd=str(cwd),
-                env=env,
-                stdin=prev_stdout,
-                stdout=stdout,
-                stderr=stderr,
-                text=True,
-                start_new_session=True,
-            )
-            if hasattr(prev_stdout, "close"):
-                prev_stdout.close()  # the previous process gets SIGPIPE if this one stops reading
-            procs.append(p)
-            prev_stdout = p.stdout if (not last and p.stdout is not None) else subprocess.DEVNULL
-        out, _ = procs[-1].communicate(timeout=max(0.05, deadline - time.time()))
-        for p in procs[:-1]:
-            p.wait(timeout=max(0.05, deadline - time.time()))
-        errfile.seek(0)
-        return procs[-1].returncode, ((out or "") + errfile.read())[:_MAX_OUTPUT_BYTES]
-    except subprocess.TimeoutExpired:
-        for p in procs:
-            _kill_proc_group(p)
-        return 124, "verify command timed out"
-    finally:
-        if hasattr(prev_stdout, "close"):
-            try:
-                prev_stdout.close()
-            except OSError:
-                pass
-        errfile.close()
+def _run_pipeline(pipe: Pipeline, cwd: Path, env, prefix: Optional[List[str]], deadline: float) -> Tuple[int, str, bool]:
+    """Run one pipeline (a | b | c) without a shell using selector I/O, pipefail, and monotonic deadline."""
+    search_path = (env or {}).get("PATH")
+
+    def _resolve(prog: str) -> Optional[str]:
+        exe = shutil.which(prog, path=search_path)
+        if not exe and env is None:
+            exe = shutil.which(prog)
+        return exe
+
+    specs = [
+        runtime_proc.PipelineSegmentSpec(
+            argv=seg.argv,
+            out_null=seg.out_null,
+            err_null=seg.err_null,
+            err_to_out=seg.err_to_out,
+        )
+        for seg in pipe.segs
+    ]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 124, "verify command timed out", True
+    res = runtime_proc.run_pipeline_monitored(
+        specs,
+        cwd=cwd,
+        env=env,
+        timeout=remaining,
+        max_output_bytes=_MAX_OUTPUT_BYTES,
+        resolve_executable=_resolve,
+        prefix=prefix,
+    )
+    if res.timed_out:
+        return 124, "verify command timed out", True
+    combined = (res.stdout + res.stderr)[:_MAX_OUTPUT_BYTES]
+    return res.exit_code, combined, False
 
 
 def _sandbox_prefix_compat(cwd: Path, tmp_dir: Optional[Path]) -> Optional[List[str]]:
@@ -634,7 +610,7 @@ def run_verify_command(cmd: str, cwd, env=None, timeout: float = 600, policy: st
     trust: the raw text via /bin/sh (still sandboxed unless sandbox=False). Returns (exit code, output)."""
     cwd = Path(cwd)
     base_env = dict(env) if env is not None else security.filtered_env()
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + float(timeout)
     with tempfile.TemporaryDirectory(prefix="omnicli-vfy-") as tmp_str:
         tmp_path = Path(os.path.realpath(tmp_str))
         if sandbox:
@@ -655,24 +631,18 @@ def run_verify_command(cmd: str, cwd, env=None, timeout: float = 600, policy: st
 
         if str(policy or "strict").lower() == "trust":
             argv = (prefix or []) + ["/bin/sh", "-c", cmd]
-            proc = None
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=str(cwd),
-                    env=base_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    start_new_session=True,
-                )
-                out, err = proc.communicate(timeout=timeout)
-                return proc.returncode, ((out or "") + (err or ""))[:_MAX_OUTPUT_BYTES]
-            except subprocess.TimeoutExpired:
-                if proc is not None:
-                    _kill_proc_group(proc)
+            res = runtime_proc.run_monitored(
+                argv,
+                cwd=cwd,
+                env=base_env,
+                timeout=max(0.05, deadline - time.monotonic()),
+                max_output_bytes=_MAX_OUTPUT_BYTES,
+            )
+            if res.timed_out:
                 return 124, "verify command timed out"
+            if res.error:
+                return res.exit_code, res.error
+            return res.exit_code, (res.stdout + res.stderr)[:_MAX_OUTPUT_BYTES]
         ok, why = check_verify_command(cmd, cwd)
         if not ok:
             return 126, f"not run: the command {why}"
@@ -683,9 +653,10 @@ def run_verify_command(cmd: str, cwd, env=None, timeout: float = 600, policy: st
         for joiner, pipe in chain:
             if (joiner == "&&" and status != 0) or (joiner == "||" and status == 0):
                 continue
-            status, out = _run_pipeline(pipe, cwd, base_env, prefix, deadline)
+            status, out, timed_out = _run_pipeline(pipe, cwd, base_env, prefix, deadline)
             output.append(out)
-            if status == 124 and "timed out" in out:
+            if timed_out:
+                status = 124
                 break
             if pipe.negate:
                 status = 0 if status != 0 else 1

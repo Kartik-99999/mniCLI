@@ -17,19 +17,20 @@ def control_path(project_dir):
 
 def _hmac_key() -> bytes:
     key_path = paths.omni_home() / ".budget_hmac"
-    try:
-        security.ensure_private_dir(key_path.parent, mode=0o700)
-        if key_path.exists():
-            security.verify_owner_and_perms(key_path, fix_perms=True, allow_missing=False)
-            raw, _t, _s = security.safe_read_text(key_path, max_bytes=256, reject_symlinks=True)
-            k = raw.strip()
-            if len(k) >= 32:
-                return bytes.fromhex(k)
-    except Exception:
-        pass
-    key_bytes = secrets.token_bytes(32)
-    security.atomic_write_text(key_path, key_bytes.hex() + "\n", mode=0o600, private_parent=True)
-    return key_bytes
+    with security.file_lock(key_path):
+        try:
+            security.ensure_private_dir(key_path.parent, mode=0o700)
+            if key_path.exists():
+                security.verify_owner_and_perms(key_path, fix_perms=True, allow_missing=False)
+                raw, _t, _s = security.safe_read_text(key_path, max_bytes=256, reject_symlinks=True)
+                k = raw.strip()
+                if len(k) >= 32:
+                    return bytes.fromhex(k)
+        except Exception:
+            pass
+        key_bytes = secrets.token_bytes(32)
+        security.atomic_write_text(key_path, key_bytes.hex() + "\n", mode=0o600, private_parent=True)
+        return key_bytes
 
 
 def _sign_payload(project_dir, data: dict) -> str:

@@ -1130,34 +1130,46 @@ class Conductor:
         data, warnings = security.validate_loaded_state(raw_data, self.dir)
         for w in warnings:
             self.say(f"{BADGE_WARN} state.json: {w}")
-        self.goal = data.get("goal") or self.goal
-        self.project_name = str(self.cfg.project_name or "").strip() or data.get("project_name", "")
-        self.plan_summary = data.get("plan_summary", "")
-        self.round = int(data.get("round", 1))
-        self.final = data.get("final") or {}
-        self.started_at = data.get("started_at", time.time())
-        self.phase = data.get("phase", "planned")
-        self.protected_paths = [str(path) for path in data.get("protected_paths", []) if isinstance(path, str)]
-        self.tasks = [Task.from_dict(t) for t in data.get("tasks", [])]
-        self.workflows = workflows.from_plan(data, self.tasks) if data.get("workflows") else []
-        for t in self.tasks:
-            if t.status == "running":
-                t.status = "pending"
-        self._saved_lead = data.get("lead", "")
-        self._saved_workers = data.get("workers", [])
+        with self.lock:
+            self.goal = str(data.get("goal") or self.goal)
+            self.project_name = str(self.cfg.project_name or "").strip() or str(data.get("project_name", ""))
+            self.plan_summary = str(data.get("plan_summary", ""))
+            try:
+                self.round = max(1, int(data.get("round", 1)))
+            except (TypeError, ValueError):
+                self.round = 1
+            raw_final = data.get("final")
+            self.final = raw_final if isinstance(raw_final, dict) else {}
+            try:
+                self.started_at = float(data.get("started_at", time.time()))
+            except (TypeError, ValueError):
+                self.started_at = time.time()
+            self.phase = str(data.get("phase", "planned"))
+            self.protected_paths = [str(path) for path in data.get("protected_paths", []) if isinstance(path, str)]
+            self.tasks = [Task.from_dict(t) for t in data.get("tasks", []) if isinstance(t, dict)]
+            self.workflows = workflows.from_plan(data, self.tasks) if data.get("workflows") else []
+            for t in self.tasks:
+                if t.status == "running":
+                    t.status = "pending"
+            self._saved_lead = str(data.get("lead", ""))
+            raw_workers = data.get("workers", [])
+            self._saved_workers = [str(w) for w in raw_workers] if isinstance(raw_workers, list) else []
         return True
 
     # ---------------------------------------------------------------- git
     def _git(self, *args: str, stdin: Optional[str] = None, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            security.safe_git_argv(*args),
+        run_kwargs = dict(
             cwd=str(cwd or self.dir),
             env=security.safe_git_env(),
-            input=stdin if stdin is not None else "",
             capture_output=True,
             text=True,
             timeout=60,
         )
+        if stdin is not None:
+            run_kwargs["input"] = stdin
+        else:
+            run_kwargs["stdin"] = subprocess.DEVNULL
+        return subprocess.run(security.safe_git_argv(*args), **run_kwargs)
 
     def setup_git(self):
         if not self.cfg.use_git or not shutil.which("git"):
@@ -1502,9 +1514,10 @@ class Conductor:
         return True
 
     def _usable(self, name: str) -> bool:
-        reset = self.quota_resets.get(name, {}).get("reset_at", 0)
-        down = name in self.down and name not in self.quota_down
-        return name in self.workers and not down and float(reset or 0) <= time.time()
+        with self.lock:
+            reset = self.quota_resets.get(name, {}).get("reset_at", 0)
+            down = name in self.down and name not in self.quota_down
+            return name in self.workers and not down and float(reset or 0) <= time.time()
 
     def _vendor(self, name: str) -> str:
         spec = self.specs.get(name, {})
@@ -1522,12 +1535,14 @@ class Conductor:
         """Wait for the earliest known quota reset when every available worker is capped."""
         excluded = exclude or []
         while not self.stopping:
-            self.quota_resets = ledger.active_quota_resets()
-            worker = self._pick_worker(excluded)
-            if worker:
-                return worker
-            resets = [float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
-                      for name in self.workers if name not in self.down and name in self.quota_resets]
+            latest_resets = ledger.active_quota_resets()
+            with self.lock:
+                self.quota_resets = latest_resets
+                worker = self._pick_worker(excluded)
+                if worker:
+                    return worker
+                resets = [float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
+                          for name in self.workers if name not in self.down and name in self.quota_resets]
             if not resets:
                 return None
             reset_at = min(resets)
@@ -1548,9 +1563,10 @@ class Conductor:
             ag.mark_unhealthy(name, reason)
 
     def _mark_quota_capped(self, name: str, reason: str, reset_at: float):
-        self.quota_resets[name] = {"reset_at": float(reset_at), "reason": reason, "observed_at": time.time()}
-        self.quota_down.add(name)
-        self.down[name] = reason
+        with self.lock:
+            self.quota_resets[name] = {"reset_at": float(reset_at), "reason": reason, "observed_at": time.time()}
+            self.quota_down.add(name)
+            self.down[name] = reason
         self.say(f"{BADGE_WARN} {name} usage resets at "
                  f"{datetime.datetime.fromtimestamp(reset_at).astimezone().strftime('%I:%M %p').lstrip('0')}; "
                  "routing work to another agent.")
@@ -1560,10 +1576,11 @@ class Conductor:
         if not self.cfg.red_team:
             return
         builder_vendor = self._vendor(builder)
-        candidates = [name for name in self.healthy if name != builder and self._vendor(name) != builder_vendor
-                      and name not in self.down]
-        reviewer = next((name for name in candidates
-                         if float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) <= time.time()), None)
+        with self.lock:
+            candidates = [name for name in self.healthy if name != builder and self._vendor(name) != builder_vendor
+                          and name not in self.down]
+            reviewer = next((name for name in candidates
+                             if float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) <= time.time()), None)
         if not reviewer:
             self.say(f"{BADGE_WARN} {task.id}: no available different-vendor agent for red-team tests; continuing without them")
             return
@@ -1572,13 +1589,16 @@ class Conductor:
             return
         prompt = build_red_team_prompt(task, workspace)
         spec = self.specs[reviewer]
+        with self.lock:
+            attempt_no = len(task.attempts) + 1
         run = ag.run_agent(spec, prompt, "edit", str(workspace), timeout=self.cfg.task_timeout_min * 60,
-                           log_path=self.logs / f"{task.id}-red-team-{reviewer}-{len(task.attempts) + 1}.md",
+                           log_path=self.logs / f"{task.id}-red-team-{reviewer}-{attempt_no}.md",
                            on_line=on_line,
                            meta={"kind": "task", "run_dir": str(self.dir), "task_id": task.id})
-        task.attempts.append({"agent": reviewer, "role": "red_team", "result": "tests generated" if run.ok else
-                              "tests unavailable: " + run.failure_reason(), "duration_sec": round(run.duration, 1),
-                              "at": datetime.datetime.now().isoformat(timespec="seconds")})
+        with self.lock:
+            task.attempts.append({"agent": reviewer, "role": "red_team", "result": "tests generated" if run.ok else
+                                  "tests unavailable: " + run.failure_reason(), "duration_sec": round(run.duration, 1),
+                                  "at": datetime.datetime.now().isoformat(timespec="seconds")})
         if run.ok:
             self.say(f"{BADGE_INFO} {task.id}: {reviewer} added independent red-team tests")
         else:
@@ -1593,15 +1613,18 @@ class Conductor:
         Returns None when no lead answers, including when the session budget is used up
         (then self.budget_reason says why).
         """
-        candidates = [n for n in [self.lead] + [x for x in self.healthy if x != self.lead]
-                      if exclude_vendor is None or self._vendor(n) != exclude_vendor]
+        with self.lock:
+            cur_lead = self.lead
+            candidates = [n for n in [cur_lead] + [x for x in self.healthy if x != cur_lead]
+                          if exclude_vendor is None or self._vendor(n) != exclude_vendor]
         for name in candidates:
-            if name in self.quota_down and float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) <= time.time():
-                self.quota_down.discard(name)
-                self.down.pop(name, None)
-            reset_at = float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
-            if name in self.down or reset_at > time.time():
-                continue
+            with self.lock:
+                if name in self.quota_down and float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) <= time.time():
+                    self.quota_down.discard(name)
+                    self.down.pop(name, None)
+                reset_at = float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
+                if name in self.down or reset_at > time.time():
+                    continue
             p = prompt
             for attempt in (1, 2):
                 if not self._reserve_call():
@@ -1642,21 +1665,25 @@ class Conductor:
                 data = ag.extract_json(run.output, required_key)
                 error = validate(data) if validate and data is not None else ""
                 if data is not None and not error:
-                    if name != self.lead:
-                        self.say(f"{BADGE_WARN} {self.lead} could not lead; {c_magenta(name)} is now the lead.")
-                        self.lead = name
+                    with self.lock:
+                        if name != self.lead:
+                            self.say(f"{BADGE_WARN} {self.lead} could not lead; {c_magenta(name)} is now the lead.")
+                            self.lead = name
                     return data
                 p = prompt + "\n\n" + (error or "Your previous reply could not be parsed.") + " Reply with only the corrected JSON."
-        resets = [float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
-                  for name in candidates if name not in self.down and
-                  float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) > time.time()]
+        with self.lock:
+            resets = [float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
+                      for name in candidates if name not in self.down and
+                      float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0) > time.time()]
         if resets and not self.stopping:
             reset_at = min(resets)
             reset_text = datetime.datetime.fromtimestamp(reset_at).astimezone().strftime("%I:%M %p").lstrip("0")
             self.say(f"{BADGE_WARN} All available leads are at a usage cap; waiting for {reset_text}.")
             while not self.stopping and time.time() < reset_at:
                 time.sleep(min(30.0, reset_at - time.time()))
-                self.quota_resets = ledger.active_quota_resets()
+                refreshed = ledger.active_quota_resets()
+                with self.lock:
+                    self.quota_resets = refreshed
             if not self.stopping:
                 return self.ask_lead(kind, prompt, required_key, exclude_vendor=exclude_vendor,
                                      workspace=workspace, validate=validate)

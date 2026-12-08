@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from omnicli import ledger, paths, security
+from omnicli import ledger, paths, runtime_proc, security, storage
 
 # Kept for backwards compatibility; code below always calls omnicli.paths so that
 # OMNICLI_HOME (used by tests) is honoured at call time.
@@ -466,27 +466,18 @@ def agent_env(spec: Optional[Dict] = None) -> Dict[str, str]:
 
 _live_lock = threading.Lock()
 _live_procs: Dict[int, subprocess.Popen] = {}
+_kill_generation = 0
 
 
 def _kill_tree(proc: subprocess.Popen, grace: float = 4.0):
     """Agents spawn their own children; kill the whole process group."""
-    if proc.poll() is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
-        proc.terminate()
-    try:
-        proc.wait(timeout=grace)
-    except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            proc.kill()
+    runtime_proc.terminate_process_group(proc, grace=grace, force_kill=False)
 
 
 def kill_all():
+    global _kill_generation
     with _live_lock:
+        _kill_generation += 1
         procs = list(_live_procs.values())
     for p in procs:
         _kill_tree(p, grace=2.0)
@@ -584,72 +575,45 @@ def run_agent(
 
     prompt_file = None
     temp_prompt = None
+    with _live_lock:
+        spawn_kill_gen = _kill_generation
     if log_path is not None:
         if os.path.islink(str(log_path)):
             return AgentRun(name, 126, "", "", 0.0, error=f"refusing symlinked log path: {log_path}")
-        security.ensure_private_dir(log_path.parent, mode=0o700)
-        prompt_path = log_path.with_suffix(".prompt.md")
-        security.atomic_write_text(prompt_path, prompt, mode=0o600, private_parent=True)
-        prompt_file = str(prompt_path)
+        try:
+            security.ensure_private_dir(log_path.parent, mode=0o700)
+            prompt_path = log_path.with_suffix(".prompt.md")
+            security.atomic_write_text(prompt_path, prompt, mode=0o600, private_parent=True)
+            prompt_file = str(prompt_path)
+        except Exception as ex:
+            return AgentRun(name, 126, "", "", 0.0, error=f"failed to write prompt file: {ex}")
     else:
-        # adapters may read the prompt from {prompt_file}; health pings have no log dir
-        fd, temp_prompt = tempfile.mkstemp(prefix="omnicli-prompt-", suffix=".md")
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
-        prompt_file = temp_prompt
+        fd = -1
+        try:
+            # adapters may read the prompt from {prompt_file}; health pings have no log dir
+            fd, temp_prompt = tempfile.mkstemp(prefix="omnicli-prompt-", suffix=".md")
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(prompt)
+            prompt_file = temp_prompt
+        except Exception as ex:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if temp_prompt:
+                _silent_unlink(temp_prompt)
+            return AgentRun(name, 126, "", "", 0.0, error=f"failed to allocate temp prompt: {ex}")
 
     cmd = build_command(spec, mode, prompt, cwd, prompt_file)
-    start = time.time()
-    out_lines: List[str] = []
-    temp_err = log_path is None
-    if temp_err:
-        # stderr is how we tell "logged out" from other failures, so always keep it
-        fd, tmp_name = tempfile.mkstemp(prefix="omnicli-agent-", suffix=".stderr")
-        os.fchmod(fd, 0o600)
-        os.close(fd)
-        err_path = Path(tmp_name)
-    else:
+    log_fh = None
+    err_fh = None
+    if log_path is not None:
         err_path = log_path.with_suffix(".stderr.log")
         if os.path.islink(str(err_path)):
             return AgentRun(name, 126, "", "", 0.0, error=f"refusing symlinked stderr path: {err_path}")
-    timed_out = {"v": False}
-
-    err_fh = None
-    try:
-        err_fd = os.open(
-            str(err_path),
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        os.fchmod(err_fd, 0o600)
-        err_fh = os.fdopen(err_fd, "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=agent_env(spec),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=err_fh,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
-    except Exception as ex:
-        if err_fh is not None:
-            try:
-                err_fh.close()
-            except OSError:
-                pass
-        if temp_prompt:
-            _silent_unlink(temp_prompt)
-        if temp_err:
-            _silent_unlink(err_path)
-        return AgentRun(name, 126, "", "", time.time() - start, error=f"failed to start: {ex}")
-
-    # the output log is written as lines arrive, so `omnicli logs --follow` / `status` see live work
-    log_fh = None
-    if log_path is not None:
         try:
             log_fd = os.open(
                 str(log_path),
@@ -660,61 +624,88 @@ def run_agent(
             log_fh = os.fdopen(log_fd, "w", encoding="utf-8")
         except Exception:
             log_fh = None
+        try:
+            err_fd = os.open(
+                str(err_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(err_fd, 0o600)
+            err_fh = os.fdopen(err_fd, "w", encoding="utf-8")
+        except Exception:
+            err_fh = None
 
-    with _live_lock:
-        _live_procs[proc.pid] = proc
-
-    def _on_timeout():
-        timed_out["v"] = True
-        _kill_tree(proc)
-
-    timer = threading.Timer(timeout, _on_timeout)
-    timer.daemon = True
-    timer.start()
-    try:
-        assert proc.stdout is not None
-        for line in iter(proc.stdout.readline, ""):
-            out_lines.append(line)
-            if log_fh is not None:
-                try:
-                    log_fh.write(line)
-                    log_fh.flush()
-                except Exception:
-                    pass
-            if on_line:
-                try:
-                    on_line(line.rstrip("\n"))
-                except Exception:
-                    pass
-        proc.wait()
-    finally:
-        timer.cancel()
-        with _live_lock:
-            _live_procs.pop(proc.pid, None)
-        err_fh.close()
+    def _on_stdout(line: str) -> None:
         if log_fh is not None:
-            log_fh.close()
-        if temp_prompt:
-            _silent_unlink(temp_prompt)
-        if proc.stdout is not None:
             try:
-                proc.stdout.close()
+                log_fh.write(line + "\n")
+                log_fh.flush()
+            except Exception:
+                pass
+        if on_line:
+            try:
+                on_line(line)
             except Exception:
                 pass
 
-    output = "".join(out_lines)
-    stderr = err_path.read_text(encoding="utf-8", errors="replace") if err_path.exists() else ""
-    if temp_err:
-        try:
-            err_path.unlink()
-        except Exception:
-            pass
+    def _on_stderr(line: str) -> None:
+        if err_fh is not None:
+            try:
+                err_fh.write(line + "\n")
+                err_fh.flush()
+            except Exception:
+                pass
+
+    def _register(proc: subprocess.Popen) -> None:
+        with _live_lock:
+            _live_procs[proc.pid] = proc
+            kill_now = _kill_generation != spawn_kill_gen
+        if kill_now:
+            _kill_tree(proc, grace=0.2)
+
+    def _unregister(proc: subprocess.Popen) -> None:
+        with _live_lock:
+            _live_procs.pop(proc.pid, None)
+
+    try:
+        proc_res = runtime_proc.run_monitored(
+            cmd,
+            cwd=Path(cwd),
+            env=agent_env(spec),
+            timeout=timeout,
+            on_stdout_line=_on_stdout,
+            on_stderr_line=_on_stderr,
+            capture_stderr=True,
+            register_proc=_register,
+            unregister_proc=_unregister,
+            grace=2.0,
+        )
+    finally:
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except Exception:
+                pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        if temp_prompt:
+            _silent_unlink(temp_prompt)
+
+    if proc_res.error:
+        return AgentRun(name, proc_res.exit_code, proc_res.stdout, proc_res.stderr,
+                        proc_res.duration_sec, error=proc_res.error)
+
+    output = proc_res.stdout
+    stderr = proc_res.stderr
     if log_path is not None and log_fh is None:
         try:
             security.atomic_write_text(log_path, output, mode=0o600, private_parent=True)
         except Exception:
             pass
-    run = AgentRun(name, proc.returncode, output, stderr, time.time() - start, timed_out=timed_out["v"])
+    run = AgentRun(name, proc_res.exit_code, output, stderr, proc_res.duration_sec, timed_out=proc_res.timed_out)
     entry = ledger.make_entry(name, mode, meta, run.duration, run.exit_code, run.ok, run.timed_out,
                               prompt, output)
     if run.quota_problem:
@@ -747,10 +738,8 @@ def _ping(spec: Dict, workdir: str, timeout: float) -> Tuple[bool, str]:
 
 
 def _load_health_cache() -> Dict:
-    try:
-        return json.loads(paths.health_cache_path().read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    data, _warn = storage.read_json_object(paths.health_cache_path(), quarantine_corrupt=False)
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
 
 
 def check_health(
@@ -778,25 +767,34 @@ def check_health(
         cached = cache.get(n)
         # Only successes are trusted from cache; a failed agent (e.g. logged out) is
         # re-pinged every run so `codex login` etc. takes effect immediately.
-        if not force and cached and cached.get("ok") and now - cached.get("checked_at", 0) < HEALTH_TTL_SEC:
+        try:
+            checked_at = float(cached.get("checked_at", 0) or 0) if isinstance(cached, dict) else 0.0
+        except (TypeError, ValueError):
+            checked_at = 0.0
+        if not force and isinstance(cached, dict) and cached.get("ok") and now - checked_at < HEALTH_TTL_SEC:
             result[n] = dict(cached, installed=True, cached=True)
         else:
             to_ping.append(n)
 
     if to_ping:
-        workdir = paths.omni_home() / "ping"
-        workdir.mkdir(parents=True, exist_ok=True)
+        workdir = security.ensure_private_dir(paths.omni_home() / "ping", mode=0o700)
+        updates: Dict[str, Dict] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(to_ping)) as ex:
             futs = {ex.submit(_ping, specs[n], str(workdir), timeout): n for n in to_ping}
             for f in concurrent.futures.as_completed(futs):
                 n = futs[f]
                 ok, reason = f.result()
-                result[n] = {"installed": True, "ok": ok, "reason": reason, "checked_at": time.time()}
-                cache[n] = {"ok": ok, "reason": reason, "checked_at": result[n]["checked_at"]}
+                entry = {"ok": ok, "reason": reason, "checked_at": time.time()}
+                result[n] = dict(entry, installed=True)
+                updates[n] = entry
                 if on_result:
                     on_result(n, ok, reason)
         try:
-            security.atomic_write_json(paths.health_cache_path(), cache, mode=0o600, private_parent=True)
+            def _merge(cur: Dict) -> None:
+                for k, v in updates.items():
+                    cur[k] = v
+
+            storage.update_json_locked(paths.health_cache_path(), _merge, sort_keys=True)
         except Exception:
             pass
     return result
@@ -804,10 +802,11 @@ def check_health(
 
 def mark_unhealthy(name: str, reason: str):
     """Remember a runtime failure (e.g. auth expired) so the next run skips that agent."""
-    cache = _load_health_cache()
-    cache[name] = {"ok": False, "reason": reason, "checked_at": time.time()}
     try:
-        security.atomic_write_json(paths.health_cache_path(), cache, mode=0o600, private_parent=True)
+        def _mark(cur: Dict) -> None:
+            cur[name] = {"ok": False, "reason": reason, "checked_at": time.time()}
+
+        storage.update_json_locked(paths.health_cache_path(), _mark, sort_keys=True)
     except Exception:
         pass
 

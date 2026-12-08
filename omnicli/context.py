@@ -11,10 +11,11 @@ import shlex
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from omnicli import security
+from omnicli import dag, security
 from omnicli.models import StepResult
 
 _TPL_RE = re.compile(r"\{prev\}|\{\{\s*([a-zA-Z0-9_.\-\[\]]+)\s*\}\}")
+_PREV_REF_RE = re.compile(r"\{prev\}|\{\{\s*prev\s*\}\}")
 _SHELL_BUILTINS = frozenset({
     "exit", "cd", "export", "unset", "eval", "source", ".", "exec",
     "set", "trap", "shift", "return", "alias", "unalias", "read",
@@ -31,10 +32,11 @@ class ExecutionContext:
         self.last_step_id: Optional[str] = None
         self._lock = threading.RLock()
 
-    def register_step_result(self, result: StepResult):
+    def register_step_result(self, result: StepResult, *, update_last: bool = True):
         with self._lock:
             self.step_results[result.step_id] = result
-            self.last_step_id = result.step_id
+            if update_last:
+                self.last_step_id = result.step_id
 
     def set_var(self, key: str, value: Any):
         with self._lock:
@@ -44,15 +46,28 @@ class ExecutionContext:
         with self._lock:
             return self.variables.get(key, default)
 
+    def _resolve_prev_locked(self, prev_step_id: Optional[str]) -> str:
+        if prev_step_id == dag.AMBIGUOUS_PREV:
+            raise ValueError(
+                "ambiguous '{prev}' placeholder with multiple dependencies; reference explicit {{steps.<id>.stdout}}"
+            )
+        if prev_step_id == "":
+            return ""
+        eff_prev = prev_step_id if prev_step_id is not None else self.last_step_id
+        if eff_prev and eff_prev in self.step_results:
+            return self.step_results[eff_prev].stdout.strip()
+        return ""
+
     def render_template(self, text: str, *, prev_step_id: Optional[str] = None) -> str:
         """Single-pass interpolation of {prev} and {{...}} placeholders (no env cascading)."""
         if not text:
             return ""
         with self._lock:
-            eff_prev = prev_step_id if prev_step_id is not None else self.last_step_id
-            prev_out = ""
-            if eff_prev and eff_prev in self.step_results:
-                prev_out = self.step_results[eff_prev].stdout.strip()
+            if prev_step_id == dag.AMBIGUOUS_PREV and _PREV_REF_RE.search(text):
+                raise ValueError(
+                    "ambiguous '{prev}' placeholder with multiple dependencies; reference explicit {{steps.<id>.stdout}}"
+                )
+            prev_out = self._resolve_prev_locked(prev_step_id) if _PREV_REF_RE.search(text) else ""
 
             def replace_match(match: re.Match) -> str:
                 raw = match.group(0)
@@ -153,62 +168,63 @@ class ExecutionContext:
         return "".join(out_parts), extra_env
 
     def _resolve_expression(self, expr: str) -> Optional[Any]:
-        # 1. Project variables
-        if expr == "project.dir" or expr == "cwd":
-            return str(self.working_dir)
-        if expr == "project.name":
-            return self.variables.get("project_name", self.working_dir.name)
+        with self._lock:
+            # 1. Project variables
+            if expr == "project.dir" or expr == "cwd":
+                return str(self.working_dir)
+            if expr == "project.name":
+                return self.variables.get("project_name", self.working_dir.name)
 
-        # 2. Environment variables: env.VAR_NAME (allowlisted safe subset only)
-        if expr.startswith("env."):
-            env_key = expr[4:]
-            return security.filtered_env(allow_fake_env=False).get(env_key, "")
+            # 2. Environment variables: env.VAR_NAME (allowlisted safe subset only)
+            if expr.startswith("env."):
+                env_key = expr[4:]
+                return security.filtered_env(allow_fake_env=False).get(env_key, "")
 
-        # 3. Direct variables: var.NAME or just NAME
-        if expr.startswith("var."):
-            var_key = expr[4:]
-            return self.variables.get(var_key, "")
-        if expr in self.variables:
-            return self.variables[expr]
+            # 3. Direct variables: var.NAME or just NAME
+            if expr.startswith("var."):
+                var_key = expr[4:]
+                return self.variables.get(var_key, "")
+            if expr in self.variables:
+                return self.variables[expr]
 
-        # 4. Step outputs: steps.<step_id>.<attr>
-        if expr.startswith("steps."):
-            parts = expr.split(".", 2)
-            if len(parts) >= 2:
-                step_id = parts[1]
-                attr = parts[2] if len(parts) > 2 else "stdout"
+            # 4. Step outputs: steps.<step_id>.<attr>
+            if expr.startswith("steps."):
+                parts = expr.split(".", 2)
+                if len(parts) >= 2:
+                    step_id = parts[1]
+                    attr = parts[2] if len(parts) > 2 else "stdout"
 
-                if step_id not in self.step_results:
-                    return ""
-
-                res = self.step_results[step_id]
-
-                if attr == "stdout":
-                    return res.stdout
-                if attr == "stdout_trimmed" or attr == "output":
-                    return res.stdout.strip()
-                if attr in ["file", "output_file", "path"]:
-                    return res.output_file or ""
-                if attr == "stderr":
-                    return res.stderr
-                if attr == "exit_code":
-                    return res.exit_code
-                if attr == "success":
-                    return res.success
-                if attr == "line0" or attr == "first_line":
-                    lines = res.stdout.strip().split("\n")
-                    return lines[0].strip() if lines else ""
-
-                # JSON parsing: steps.<step_id>.json.<field>
-                if attr.startswith("json."):
-                    json_key = attr[5:]
-                    try:
-                        data = json.loads(res.stdout)
-                        return self._get_nested_key(data, json_key)
-                    except Exception:
+                    if step_id not in self.step_results:
                         return ""
 
-        return None
+                    res = self.step_results[step_id]
+
+                    if attr == "stdout":
+                        return res.stdout
+                    if attr == "stdout_trimmed" or attr == "output":
+                        return res.stdout.strip()
+                    if attr in ["file", "output_file", "path"]:
+                        return res.output_file or ""
+                    if attr == "stderr":
+                        return res.stderr
+                    if attr == "exit_code":
+                        return res.exit_code
+                    if attr == "success":
+                        return res.success
+                    if attr == "line0" or attr == "first_line":
+                        lines = res.stdout.strip().split("\n")
+                        return lines[0].strip() if lines else ""
+
+                    # JSON parsing: steps.<step_id>.json.<field>
+                    if attr.startswith("json."):
+                        json_key = attr[5:]
+                        try:
+                            data = json.loads(res.stdout)
+                            return self._get_nested_key(data, json_key)
+                        except Exception:
+                            return ""
+
+            return None
 
     def _get_nested_key(self, data: Any, key_path: str) -> Any:
         keys = key_path.split(".")
