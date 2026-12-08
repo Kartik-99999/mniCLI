@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import codecs
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from omnicli import paths, runs
+from omnicli import paths, runs, security
 from omnicli.ui import BADGE_INFO, BADGE_WARN, c_bold, c_cyan, c_dim, c_magenta, print_table
 
 NAMES = ["logs"]
@@ -212,7 +213,7 @@ def collect_entries(logs_dir: Path, state: Optional[Dict] = None,
     except OSError:
         return []
     for f in children:
-        if not f.is_file():
+        if not security.is_within(logs_dir, f, reject_symlinks=True) or not f.is_file():
             continue
         split = split_log_filename(f.name)
         if split:
@@ -368,8 +369,9 @@ def _read(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text, _trunc, _total = security.safe_read_text(path, max_bytes=2_000_000, reject_symlinks=True)
+        return security.sanitize_terminal_text(text, allow_newlines=True)
+    except (OSError, security.SecurityError):
         return None
 
 
@@ -591,14 +593,16 @@ def follow_logs(pick: Callable[[], Optional[Dict]], logs_dir: Path, stream: str 
                 waiting_note = True
 
             if current is not None:
-                path = logs_dir / (current["stem"] + _SUFFIX_FOR[stream])
                 try:
+                    path = security.resolve_within(logs_dir, current["stem"] + _SUFFIX_FOR[stream], reject_symlinks=True)
                     size = path.stat().st_size
-                except OSError:
+                except (OSError, security.SecurityError):
+                    path = None
                     size = None
-                if size is None:
+                if size is None or path is None:
                     if not waiting_note:
-                        emit(c_dim(f"(waiting for {path.name} to appear)") + "\n")
+                        name_shown = current["stem"] + _SUFFIX_FOR[stream]
+                        emit(c_dim(f"(waiting for {name_shown} to appear)") + "\n")
                         waiting_note = True
                 else:
                     if size < pos:
@@ -606,11 +610,16 @@ def follow_logs(pick: Callable[[], Optional[Dict]], logs_dir: Path, stream: str 
                         pos = 0
                         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     if size > pos:
-                        with open(path, "rb") as fh:
-                            fh.seek(pos)
-                            data = fh.read()
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        try:
+                            fd = os.open(str(path), flags)
+                            with os.fdopen(fd, "rb") as fh:
+                                fh.seek(pos)
+                                data = fh.read(1_000_000)
+                        except OSError:
+                            data = b""
                         pos += len(data)
-                        text = decoder.decode(data)
+                        text = security.sanitize_terminal_text(decoder.decode(data), allow_newlines=True)
                         if initial and tail is not None:
                             text, hidden = tail_text(text, tail)
                             if hidden:

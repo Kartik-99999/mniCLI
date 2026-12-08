@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from omnicli import paths, settings
+from omnicli import paths, security, settings
 from omnicli.ui import (
     BADGE_FAILED,
     BADGE_INFO,
@@ -450,9 +450,8 @@ def _cmd_edit(args) -> int:
         return 1
     try:
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(settings.load_raw(), indent=2) + "\n", encoding="utf-8")
-    except OSError as ex:
+            security.atomic_write_json(path, settings.load_raw(), mode=0o600, private_parent=True)
+    except (OSError, security.SecurityError) as ex:
         return _fail(f"could not create {path}: {ex}")
     try:
         cmd = shlex.split(editor) + [str(path)]
@@ -527,7 +526,7 @@ def _write_file(path: Path, data: Dict[str, Any], force: bool) -> Tuple[str, Opt
     if path.exists():
         backup = backup_path(path)
         path.replace(backup)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    security.atomic_write_json(path, data, mode=0o600, private_parent=True)
     return ("replaced" if backup else "written"), backup
 
 
@@ -535,8 +534,8 @@ def handle_init(args) -> int:
     home = paths.omni_home()
     force = bool(getattr(args, "force", False))
     try:
-        home.mkdir(parents=True, exist_ok=True)
-    except OSError as ex:
+        security.ensure_private_dir(home, mode=0o700)
+    except (OSError, security.SecurityError) as ex:
         return _fail(f"could not create {home}: {ex}", "set OMNICLI_HOME to a writable folder")
 
     print(f"\n{BADGE_INFO} Setting up OmniCLI in {c_bold(str(home))}")

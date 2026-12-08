@@ -54,7 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from omnicli import ledger, paths
+from omnicli import ledger, paths, security
 
 # Kept for backwards compatibility; code below always calls omnicli.paths so that
 # OMNICLI_HOME (used by tests) is honoured at call time.
@@ -240,18 +240,33 @@ def parse_quota_reset(text: str, now: Optional[float] = None) -> Optional[float]
 
 
 def load_agent_specs(config_path: Optional[Path] = None) -> Dict[str, Dict]:
-    """Built-in adapters merged with user overrides from ~/.omnicli/agents.json."""
+    """Built-in adapters merged with validated user overrides from ~/.omnicli/agents.json."""
     specs = {k: dict(v, id=k) for k, v in BUILTIN_AGENTS.items()}
     path = config_path or paths.agents_config_path()
     if path.exists():
         try:
-            cfg = json.loads(path.read_text(encoding="utf-8"))
-            for name, override in (cfg.get("agents") or {}).items():
+            security.verify_owner_and_perms(path, fix_perms=True, allow_missing=False)
+            text, _trunc, _total = security.safe_read_text(path, reject_symlinks=True, allow_missing=False)
+            cfg = json.loads(text)
+            if not isinstance(cfg, dict):
+                raise ValueError("agents.json root must be a JSON object")
+            agents_map = cfg.get("agents") or {}
+            if not isinstance(agents_map, dict):
+                raise ValueError("agents.json 'agents' must be an object")
+            for name, override in agents_map.items():
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                cleaned, warnings = security.validate_agent_override(name, override)
+                for w in warnings:
+                    print(f"[omnicli] {w}")
+                if cleaned is None:
+                    continue
                 base = specs.get(name, {"name": name, "bin": name, "strengths": "general coding"})
-                specs[name] = dict(base, **override, id=name)
+                specs[name] = dict(base, **cleaned, id=name)
             for name in cfg.get("disabled") or []:
-                specs.pop(name, None)
-        except Exception as ex:  # a broken config must never take the whole tool down
+                if isinstance(name, str):
+                    specs.pop(name, None)
+        except Exception as ex:  # a broken or unsafe config must never take the whole tool down
             print(f"[omnicli] ignoring invalid {path}: {ex}")
     return specs
 
@@ -270,14 +285,14 @@ def resolve_bin(spec: Dict) -> Optional[str]:
 
 
 def with_options(spec: Dict, model: Optional[str] = None, effort: Optional[str] = None) -> Dict:
-    """Copy of `spec` carrying a model / effort, applied only when the adapter has a verified
-    flag for it (and, for effort, only a level the CLI accepts). Never mutates `spec`."""
+    """Copy of `spec` carrying a validated model / effort, applied only when the adapter
+    supports it. Never mutates `spec`."""
     out = dict(spec)
     model = str(model or "").strip()
     effort = str(effort or "").strip()
-    if model and out.get("model_args"):
+    if model and out.get("model_args") and security.SAFE_MODEL_RE.fullmatch(model):
         out["_model"] = model
-    if effort and out.get("effort_args") and effort_supported(out, model, effort):
+    if effort and out.get("effort_args") and effort_supported(out, out.get("_model") or model, effort):
         out["_effort"] = effort
     return out
 
@@ -296,19 +311,27 @@ def effort_levels(spec: Dict, model: Optional[str] = None) -> List[str]:
     return levels
 
 
+_STANDARD_EFFORT_TIERS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+
+
 def effort_supported(spec: Dict, model: Optional[str], effort: str) -> bool:
-    """Whether an explicitly configured effort can safely be passed to a CLI."""
+    """Whether an explicitly configured effort can safely be passed to a CLI (fail-closed)."""
+    eff = str(effort or "").strip()
+    if not eff or not security.SAFE_EFFORT_RE.fullmatch(eff):
+        return False
     if model:
         from omnicli import model_catalog
         discovered = model_catalog.cached_effort_levels(spec, str(model))
         if discovered is not None:
-            return effort in discovered
+            return eff in discovered
         # A saved Codex tier should still work tomorrow. Discovery refreshes
         # expired metadata and returns no tiers for an unconfirmed model.
         if str(spec.get("id") or "").lower() == "codex":
-            return effort in model_catalog.effort_levels(spec, model)
+            return eff in model_catalog.effort_levels(spec, model)
     levels = effort_levels(spec, model)
-    return not levels or effort in levels
+    if "effort_levels" in spec or str(spec.get("id") or "") in BUILTIN_AGENTS:
+        return bool(levels) and eff in levels
+    return eff.lower() in _STANDARD_EFFORT_TIERS
 
 
 def with_saved_options(spec: Dict, name: str) -> Dict:
@@ -346,11 +369,11 @@ def option_args(spec: Dict, mode: str, model: Optional[str] = None, effort: Opti
     effort = spec.get("_effort") if effort is None else effort
     add_dirs = spec.get("_add_dirs") if add_dirs is None else add_dirs
     out: List[str] = []
-    if model and spec.get("model_args"):
-        out += [str(a).replace("{model}", str(model)) for a in spec["model_args"]]
+    if model and spec.get("model_args") and security.SAFE_MODEL_RE.fullmatch(str(model).strip()):
+        out += [str(a).replace("{model}", str(model).strip()) for a in spec["model_args"]]
     if effort and spec.get("effort_args"):
         if effort_supported(spec, model, effort):
-            out += [str(a).replace("{effort}", str(effort)) for a in spec["effort_args"]]
+            out += [str(a).replace("{effort}", str(effort).strip()) for a in spec["effort_args"]]
     if add_dirs and mode == "edit" and spec.get("add_dir_args"):
         for d in add_dirs:
             out += [str(a).replace("{add_dir}", str(d)) for a in spec["add_dir_args"]]
@@ -365,19 +388,20 @@ def option_args(spec: Dict, mode: str, model: Optional[str] = None, effort: Opti
     return out
 
 
+_CMD_PH_RE = re.compile(r"\{dir\}|\{prompt_file\}|\{prompt\}")
+
+
 def build_command(spec: Dict, mode: str, prompt: str, cwd: str, prompt_file: Optional[str] = None,
                   model: Optional[str] = None, effort: Optional[str] = None,
                   add_dirs: Optional[List[str]] = None) -> List[str]:
     binary = resolve_bin(spec) or spec.get("bin", "")
     template = spec.get(mode) or spec.get("edit") or ["{prompt}"]
-    args = []
-    for a in template:
-        a = a.replace("{dir}", cwd)
-        if "{prompt_file}" in a:
-            a = a.replace("{prompt_file}", prompt_file or "")
-        if "{prompt}" in a:
-            a = a.replace("{prompt}", prompt)
-        args.append(a)
+    mapping = {
+        "{dir}": cwd,
+        "{prompt_file}": prompt_file or "",
+        "{prompt}": prompt,
+    }
+    args = [_CMD_PH_RE.sub(lambda m: mapping[m.group(0)], a) for a in template]
     extra = option_args(spec, mode, model, effort, add_dirs)
     if extra:
         if spec.get("options_before_prompt") and template and template[-1] == "{prompt}":
@@ -417,22 +441,25 @@ def agent_env(spec: Optional[Dict] = None) -> Dict[str, str]:
     """Environment for a child process. With `spec`, that AI CLI's own variables are added;
     without it (verify commands, version checks) no AI credentials are included."""
     names = set(_BASE_ENV)
-    prefixes = list(_BASE_PREFIXES)
+    prefixes: List[str] = []
+    passthrough: List[str] = []
     if spec:
         extra_names, extra_prefixes = _AGENT_ENV.get(str(spec.get("id", "")), (set(), ()))
         names |= set(extra_names)
         prefixes += list(extra_prefixes)
-        names |= {str(n) for n in (spec.get("env_passthrough") or [])}
+        passthrough.extend(str(n) for n in (spec.get("env_passthrough") or []))
     try:
         from omnicli import settings
-        names |= {str(n) for n in (settings.get("env_passthrough") or [])}
+        passthrough.extend(str(n) for n in (settings.get("env_passthrough") or []))
     except Exception:
         pass
-    pre = tuple(prefixes)
-    env = {k: v for k, v in os.environ.items()
-           if (k in names or k.startswith(pre)) and k not in _STRIP_ENV}
-    env.setdefault("NO_COLOR", "1")
-    return env
+    return security.filtered_env(
+        extra_names=names,
+        extra_prefixes=prefixes,
+        passthrough=passthrough,
+        strip=_STRIP_ENV,
+        allow_fake_env=True,
+    )
 
 
 # --------------------------------------------------------------------------- running
@@ -558,12 +585,16 @@ def run_agent(
     prompt_file = None
     temp_prompt = None
     if log_path is not None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        prompt_file = str(log_path.with_suffix(".prompt.md"))
-        Path(prompt_file).write_text(prompt, encoding="utf-8")
+        if os.path.islink(str(log_path)):
+            return AgentRun(name, 126, "", "", 0.0, error=f"refusing symlinked log path: {log_path}")
+        security.ensure_private_dir(log_path.parent, mode=0o700)
+        prompt_path = log_path.with_suffix(".prompt.md")
+        security.atomic_write_text(prompt_path, prompt, mode=0o600, private_parent=True)
+        prompt_file = str(prompt_path)
     else:
         # adapters may read the prompt from {prompt_file}; health pings have no log dir
         fd, temp_prompt = tempfile.mkstemp(prefix="omnicli-prompt-", suffix=".md")
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt)
         prompt_file = temp_prompt
@@ -575,14 +606,24 @@ def run_agent(
     if temp_err:
         # stderr is how we tell "logged out" from other failures, so always keep it
         fd, tmp_name = tempfile.mkstemp(prefix="omnicli-agent-", suffix=".stderr")
+        os.fchmod(fd, 0o600)
         os.close(fd)
         err_path = Path(tmp_name)
     else:
         err_path = log_path.with_suffix(".stderr.log")
+        if os.path.islink(str(err_path)):
+            return AgentRun(name, 126, "", "", 0.0, error=f"refusing symlinked stderr path: {err_path}")
     timed_out = {"v": False}
 
+    err_fh = None
     try:
-        err_fh = open(err_path, "w", encoding="utf-8")
+        err_fd = os.open(
+            str(err_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.fchmod(err_fd, 0o600)
+        err_fh = os.fdopen(err_fd, "w", encoding="utf-8")
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -595,16 +636,28 @@ def run_agent(
             start_new_session=True,
         )
     except Exception as ex:
-        err_fh.close()
+        if err_fh is not None:
+            try:
+                err_fh.close()
+            except OSError:
+                pass
         if temp_prompt:
             _silent_unlink(temp_prompt)
+        if temp_err:
+            _silent_unlink(err_path)
         return AgentRun(name, 126, "", "", time.time() - start, error=f"failed to start: {ex}")
 
     # the output log is written as lines arrive, so `omnicli logs --follow` / `status` see live work
     log_fh = None
     if log_path is not None:
         try:
-            log_fh = open(log_path, "w", encoding="utf-8")
+            log_fd = os.open(
+                str(log_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(log_fd, 0o600)
+            log_fh = os.fdopen(log_fd, "w", encoding="utf-8")
         except Exception:
             log_fh = None
 
@@ -658,7 +711,7 @@ def run_agent(
             pass
     if log_path is not None and log_fh is None:
         try:
-            log_path.write_text(output, encoding="utf-8")
+            security.atomic_write_text(log_path, output, mode=0o600, private_parent=True)
         except Exception:
             pass
     run = AgentRun(name, proc.returncode, output, stderr, time.time() - start, timed_out=timed_out["v"])
@@ -743,8 +796,7 @@ def check_health(
                 if on_result:
                     on_result(n, ok, reason)
         try:
-            paths.omni_home().mkdir(parents=True, exist_ok=True)
-            paths.health_cache_path().write_text(json.dumps(cache, indent=2), encoding="utf-8")
+            security.atomic_write_json(paths.health_cache_path(), cache, mode=0o600, private_parent=True)
         except Exception:
             pass
     return result
@@ -755,8 +807,7 @@ def mark_unhealthy(name: str, reason: str):
     cache = _load_health_cache()
     cache[name] = {"ok": False, "reason": reason, "checked_at": time.time()}
     try:
-        paths.health_cache_path().parent.mkdir(parents=True, exist_ok=True)
-        paths.health_cache_path().write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        security.atomic_write_json(paths.health_cache_path(), cache, mode=0o600, private_parent=True)
     except Exception:
         pass
 

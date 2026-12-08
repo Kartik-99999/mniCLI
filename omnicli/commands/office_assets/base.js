@@ -297,14 +297,26 @@
   }
 
   var demoStep = 0;
+  var officeKey = "";
+  function extractAndScrubKey() {
+    var m = location.hash.match(/(?:^#|&)key=([A-Za-z0-9_-]+)/);
+    if (m && m[1]) {
+      officeKey = m[1];
+      try { sessionStorage.setItem("omnicliOfficeKey", officeKey); } catch (e) { /* storage blocked */ }
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { /* ignore */ }
+    } else if (!officeKey) {
+      try { officeKey = sessionStorage.getItem("omnicliOfficeKey") || ""; } catch (e) { officeKey = ""; }
+    }
+    return officeKey;
+  }
   function poll() {
     if (demo) {
       render(OO.deriveModel(demoSnapshot(demoStep++)));
       text("refresh", "Demo · step " + (((demoStep - 1) % DEMO.length) + 1) + "/" + DEMO.length);
       return;
     }
-    // the access key is in the link's #fragment (never sent to servers); the data endpoint requires it
-    var key = (location.hash.match(/(?:^#|&)key=([A-Za-z0-9_-]+)/) || [])[1] || "";
+    // Scrub the access key from location.hash once captured so it does not linger in URL history.
+    var key = extractAndScrubKey();
     fetch("/snapshot", { cache: "no-store", headers: { "X-OmniCLI-Key": key } }).then(function (r) {
       if (r.status === 403) throw new Error("locked");
       if (!r.ok) throw new Error("Run state unavailable");

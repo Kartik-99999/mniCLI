@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from omnicli import security
 from omnicli.paths import project_state_dir, runs_registry_path
 
 _lock = threading.Lock()
@@ -45,10 +46,7 @@ def _load() -> Dict[str, Dict]:
 
 def _save(data: Dict[str, Dict]) -> None:
     path = runs_registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    security.atomic_write_json(path, data, mode=0o600, private_parent=True)
 
 
 def register_run(record: Dict) -> None:
@@ -78,15 +76,21 @@ def forget_run(project_dir) -> bool:
 
 
 def pid_alive(pid: int) -> bool:
-    if not pid:
+    if not pid or isinstance(pid, bool):
         return False
     try:
-        os.kill(int(pid), 0)
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        os.kill(p, 0)
         return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return False
     except Exception:
         return False
 
@@ -139,8 +143,18 @@ def find_run(ref: str) -> Optional[Dict]:
 
 
 def load_state(project_dir) -> Optional[Dict]:
-    """Read a run's state.json (None if missing/corrupt)."""
+    """Read a run's state.json safely (None if missing, symlinked, or corrupt)."""
     try:
-        return json.loads((project_state_dir(project_dir) / "state.json").read_text(encoding="utf-8"))
+        sdir = project_state_dir(project_dir)
+        path = sdir / "state.json"
+        if not path.exists():
+            return None
+        text, _trunc, _total = security.safe_read_text(
+            path, root=sdir, max_bytes=10_000_000, reject_symlinks=True, allow_missing=True
+        )
+        if not text:
+            return None
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None

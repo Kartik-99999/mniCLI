@@ -31,3 +31,24 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 ### 4. Coverage Baseline
 
 - Not yet measured in M0. Planned in M6 using stdlib `trace` (and `coverage` in CI if installed) targeting >=90% line/branch coverage across critical security, execution engine, and core orchestration modules.
+
+---
+
+## M1 — Critical Security Hardening (`omnicli/security.py`, `SECURITY.md`, `tests/test_security.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M1-Edit)
+
+- **Command:** `PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 569 tests in 59.114s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** All `542` baseline tests + `27` new adversarial & regression tests in `tests/test_security.py` (including nested macOS `sandbox-exec` verification and live `office` localhost HTTP server security header/CSP/CORS checks).
+
+### 2. Targeted Syntax & Inner-Sandbox Checks (Post-Final-M1-Edit)
+
+- **Syntax Compile:** `/Library/Developer/CommandLineTools/usr/bin/python3 -m compileall -q omnicli tests` -> exit `0`
+- **Inner-Sandbox Security Suite:** `tests.test_security` -> `24` non-network/non-nested tests passed, `1` skipped (`nested macOS sandbox unavailable in outer runner`), `2` expected TCP localhost errors inside sandbox (`office` HTTP server tests, both passed in full host run above).
+
+### 3. Independent Review Gates
+
+- **`independent_reviewer`:** **PASS** (verified all final M1 hunks, Python 3.9.6 stdlib-only compliance, `review --image` atomic `0o600`/symlink guard, `atomic_write_text(..., root=...)` containment).
+- **`red_team_specialist`:** **PASS** (verified closure of bundled/colon/attached-path flag bypasses in `safecmd.py`, pre-mkdir parent symlink check, mixed-case proxy/PATH `step.env` filtering, Markdown code-span/table-cell/link escaping, and byte-exact `<script>{}</script>` CSP hash parity in `office.py`).

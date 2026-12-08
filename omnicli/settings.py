@@ -13,6 +13,7 @@ command-line flags always win.
 import json
 from typing import Any, Dict, Optional
 
+from omnicli import security
 from omnicli.paths import settings_path
 
 # key -> (type, default, help). Dict-typed keys hold per-agent values: "models.claude".
@@ -121,8 +122,7 @@ def coerce(key: str, raw: Any) -> Any:
 
 def _write(data: Dict[str, Any]) -> None:
     path = settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    security.atomic_write_json(path, data, mode=0o600, private_parent=True)
 
 
 def set_value(key: str, raw: Any) -> Any:

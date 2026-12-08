@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from dataclasses import fields as dataclass_fields
@@ -31,6 +33,7 @@ from typing import Dict, List, Optional, Tuple
 from omnicli import agents
 from omnicli import paths
 from omnicli import runs as run_registry
+from omnicli import security
 from omnicli import settings
 from omnicli.conductor import (
     TASK_JSON_SHAPE,
@@ -171,17 +174,25 @@ def pick_reviewer(specs: Dict[str, Dict], health: Dict[str, Dict], order: List[s
 
 
 def _key_file_excerpts(target: Path) -> str:
+    from omnicli import security
     names: List[str] = []
     try:
-        names += sorted(p.name for p in target.iterdir() if p.is_file() and p.name.lower().startswith("readme"))
+        names += sorted(
+            p.name for p in target.iterdir()
+            if not p.is_symlink() and p.is_file() and p.name.lower().startswith("readme")
+            and security.is_within(target, p, reject_symlinks=True)
+        )
     except Exception:
         pass
-    names += [n for n in KEY_FILES if (target / n).is_file()]
+    for n in KEY_FILES:
+        cand = target / n
+        if security.is_within(target, cand, reject_symlinks=True) and cand.is_file():
+            names.append(n)
     blocks: List[str] = []
     total = 0
     for name in dict.fromkeys(names):
         try:
-            text = (target / name).read_text(encoding="utf-8", errors="replace")
+            text, _trunc, _sz = security.safe_read_text(target / name, root=target, max_bytes=200_000, reject_symlinks=True)
         except Exception:
             continue
         if len(text) > MAX_FILE_CHARS:
@@ -372,12 +383,9 @@ def print_review(result: Dict, verbose: bool = False) -> None:
 
 
 def save_review(target: Path, result: Dict) -> Path:
-    d = _review_dir(target)
-    d.mkdir(parents=True, exist_ok=True)
+    d = _review_dir(Path(target).expanduser().resolve())
     path = d / "latest.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    security.atomic_write_json(path, result, mode=0o600, private_parent=True, root=d)
     return path
 
 
@@ -412,12 +420,13 @@ def run_review(spec: Dict, prompt: str, target: Path, timeout_min: float, stamp:
 
 def write_fix_state(target: Path, result: Dict, tasks: List[Task], reviewer: str, workers: List[str]) -> Path:
     """Write <dir>/.omnicli/team/state.json in Conductor.save_state's schema, phase 'planned'."""
-    state_dir = paths.project_state_dir(target)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = security.ensure_private_dir(paths.project_state_dir(Path(target).expanduser().resolve()), mode=0o700)
     state_path = state_dir / "state.json"
-    if state_path.exists():  # a finished run: keep its record instead of silently overwriting it
+    if state_path.exists() and not os.path.islink(str(state_path)):  # keep record of previous finished run
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        state_path.replace(state_dir / f"state.before-review-fix-{stamp}.json")
+        backup = state_dir / f"state.before-review-fix-{stamp}.json"
+        if not os.path.islink(str(backup)):
+            state_path.replace(backup)
     now = time.time()
     summary = result.get("summary") or "review findings"
     data = {
@@ -436,9 +445,7 @@ def write_fix_state(target: Path, result: Dict, tasks: List[Task], reviewer: str
         "pid": 0,
         "tasks": [asdict(t) for t in tasks],
     }
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    security.atomic_write_json(state_path, data, mode=0o600, private_parent=True, root=state_dir)
     run_registry.register_run({
         "dir": str(target), "goal": data["goal"], "project_name": data["project_name"], "phase": "planned",
         "lead": reviewer, "workers": list(workers), "tasks_total": len(tasks), "tasks_done": 0,
@@ -589,11 +596,31 @@ def handler(args) -> int:
     installed, missing = tool_report()
     stored_images = []
     if image_paths:
-        image_dir = _review_dir(target) / "attachments"
-        image_dir.mkdir(parents=True, exist_ok=True)
+        image_dir = security.ensure_private_dir(_review_dir(target) / "attachments", mode=0o700)
         for index, image in enumerate(image_paths, 1):
-            dest = image_dir / "{}-{}".format(index, image.name)
-            shutil.copy2(str(image), str(dest))
+            dest = security.resolve_within(image_dir, f"{index}-{image.name}", reject_symlinks=True)
+            if os.path.islink(str(dest)):
+                raise security.SecurityError(f"refusing symlinked attachment path: {dest}")
+            raw_img = Path(image).read_bytes()
+            fd, tmp_img = tempfile.mkstemp(prefix=".img.", suffix=".tmp", dir=str(image_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw_img)
+                    fh.flush()
+                fd = -1
+                os.replace(tmp_img, str(dest))
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_img)
+                except OSError:
+                    pass
+                raise
             stored_images.append(str(dest))
     prompt = build_review_prompt(target, focus, specs, workers, installed, missing, max_tasks, stored_images)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")

@@ -40,21 +40,22 @@ OmniCLI orchestrates multiple external AI provider CLIs (`claude`, `codex`, `agy
 
 ---
 
-## 3. Target Security Architecture (`omnicli/security.py` + Module Controls)
+## 3. Implemented Security Architecture (M1 Completed & Verified)
 
-All security-critical primitives are centralized in a single Python 3.9 stdlib module (`omnicli/security.py`) with zero third-party dependencies:
+All security-critical primitives are centralized in a single Python 3.9 stdlib module (`omnicli/security.py`) with zero third-party dependencies (`SECURITY.md` documents the public policy & disclosure guarantees):
 
-1. **Identity & Input Validation:** `validate_safe_id`, `sanitize_id_token`, `validate_agent_override`, `validate_loaded_state`.
-2. **Symlink-Safe Path Containment:** `has_symlink_component`, `resolve_within(..., reject_symlinks=True)`, `is_within`, `safe_read_text(..., max_bytes=...)`.
-3. **Private Owner-Only Persistence:** `ensure_private_dir(0o700)`, `verify_owner_and_perms`, `atomic_write_text(mode=0o600)`, `atomic_write_json`, `append_jsonl_locked`.
-4. **Centralized Secret & PII Redaction:** `redact_secrets(text, redact_paths=..., redact_emails=...)`, `redact_structure(...)` covering PEM private keys, credentialed URIs/DSNs, Slack/Discord webhooks, AWS (`AKIA`/`ASIA`), GitHub (`gh*`/`github_pat_`), GitLab (`glpat-`), Stripe (`sk_live_`/`rk_live_`), AI/cloud keys (`sk-`, `AIza`, `ya29.`), npm/PyPI/HF/Vault/SendGrid/DO/Twilio, JWTs, `Bearer`/`Basic` auth headers, CLI flag tokens, and key-value assignments.
-5. **Subprocess & Git Safety:** `filtered_env(...)` (removes `OMNICLI_*`, strips credentials from proxy URLs, blocks `DANGEROUS_ENV_VARS` like `LD_PRELOAD`/`DYLD_*`/`PYTHONPATH`/`NODE_OPTIONS`/`GIT_*`), `safe_git_argv(...)` (`protocol.file.allow=never`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c diff.external=`), `safe_git_env()`.
-6. **Terminal Hygiene:** `sanitize_terminal_text()` stripping ANSI/OSC escapes and control chars on CLI displays.
+1. **Identity & Input Validation:** `validate_safe_id`, `sanitize_id_token`, `validate_agent_override` (checks `readonly`, `edit`, `base_args`, `args`, `model_args`, `effort_args`, `add_dir_args`, `image_args`), `validate_loaded_state` (validates tasks, `owns`, `.git`/`.omnicli` exclusions, `worktrees` containment, `protected_paths`).
+2. **Symlink-Safe Path Containment:** `has_symlink_component` (with macOS `/tmp`, `/var`, `/etc` OS-prefix normalization), `resolve_within(..., reject_symlinks=True)`, `is_within`, `safe_read_text(..., max_bytes=..., root=..., reject_symlinks=True)`.
+3. **Private Owner-Only Persistence:** `ensure_private_dir(0o700)`, `verify_owner_and_perms`, `atomic_write_text(mode=0o600, root=..., reject_symlinks=True)` (enforcing pre-mkdir parent symlink checks), `atomic_write_json`, `append_jsonl_locked` (`RLock` + `fcntl.flock`).
+4. **Centralized Secret & PII Redaction:** `redact_secrets(text, redact_paths=..., redact_emails=...)` (ordered before path/entropy regexes, covering JSON/quoted values, `X-OmniCLI-Key`/`Authorization` headers, PEM keys, credentialed/passwordless URIs, schemeless proxy credentials, webhooks, cloud/AI tokens, JWTs), `redact_structure(...)`.
+5. **Subprocess & Git Safety:** `filtered_env(...)` (removes `OMNICLI_*` unless explicitly `allow_fake_env` for `OMNICLI_FAKE_*`, strips proxy creds, sanitizes `PATH`, blocks `DANGEROUS_ENV_VARS` like `LD_PRELOAD`/`DYLD_*`/`PYTHONPATH`/`NODE_OPTIONS`/`GIT_*`), `safe_git_argv(...)` (`protocol.file.allow=never`, `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, `-c credential.helper=`, `--no-ext-diff --no-textconv` on `diff`/`show`/`log`), `safe_git_env()`, `gitutil.safe_rev`.
+6. **Dashboard, Export & Verification Hygiene:** `office.py` fail-closed `403` without key, `Host`/`Origin`/`Sec-Fetch-Site` enforcement, byte-exact SHA-256 `script-src` CSP (`style-src 'self' 'unsafe-inline'` strictly scoped for dynamic scene CSS), `export.py` zero-JS CSP + escaped Markdown, `safecmd.py` fail-closed verification sandbox (macOS `sandbox-exec` + Linux `bwrap` with `$HOME`/`/tmp`/`.git`/`.omnicli` protection), and `sanitize_terminal_text()`.
 
 ---
 
 ## 4. Documented Residual Risks
 
 1. Explicit user opt-outs (`verify_sandbox=false`, `verify_policy=trust`, `--add-dir` overrides) remain user-authorized execution choices; M1 guarantees they never activate silently and emit explicit warnings.
-2. On Linux/non-Darwin hosts, Python 3.9 stdlib lacks built-in syscall/namespace isolation without external tools (`bwrap`). Default `verify_sandbox=True` will **fail closed** (exit 126) unless a supported OS sandbox (`sandbox-exec` on macOS, or vetted container/user opt-out `verify_sandbox=false` where appropriate) is configured.
-3. Autonomous workers running project interpreters/test runners (`pytest`, `node`, `muse --approval-mode never`) execute repository code when writing/testing files; OS-level worker/verify sandboxing + worktree separation + strict `.git/` write blocking form the defense-in-depth boundary.
+2. On Linux/non-Darwin hosts without `bwrap` installed (or inside restricted outer macOS containers blocking nested `sandbox-exec`), default `verify_sandbox=True` **fails closed** (exit `126`) rather than silently falling back to unsandboxed execution (`verify_sandbox=false` opt-out required).
+3. Autonomous workers running project interpreters/test runners execute repository code inside their workspace; OS-level verify sandboxing + worktree scope checks + strict `.git/` & `.omnicli/` write protection + symlink staging rejection provide defense in depth.
+4. Markdown exports are protected against raw HTML injection, code-span newline breakouts, table-cell pipe breakouts, and dangerous `javascript:`/`vbscript:`/`data:` inline links; defense-in-depth assumes downstream Markdown viewers do not enable unsafe raw HTML/URI extensions.

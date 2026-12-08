@@ -1,6 +1,6 @@
 # Engineering Progress Tracker
 
-**Current Active Milestone:** Starting **M1 — Critical Security Hardening** (M0 Completed)
+**Current Active Milestone:** Completing **M1 — Critical Security Hardening** -> Starting **M2 — Runtime Reliability & Execution**
 **Active Branch:** `engineering/production-grade-transformation`  
 **Base Commit (`main`):** `59615e84d469081b4f9417bef56b357bb197553a`  
 **Supervisor Model:** Gemini 4 Hydrogen
@@ -11,9 +11,9 @@
 
 | Milestone | Status | Checkpoint Commit | Notes |
 |---|---|---|---|
-| **M0 — Investigation & Baseline** | **DONE** | M0 commit (pending push) | Repo & 542-test baseline verified; `SEC-01..05` & `REL-01..06` confirmed; external skills pinned/reviewed; 3 specialist audit subagents completed; all 10 docs under `docs/engineering/` committed. |
-| **M1 — Critical Security Hardening** | **IN PROGRESS** | — | Threat model ready; implement `omnicli/security.py`, fail-closed sandbox, injection/env/permission/export/office/git hardening + `SECURITY.md` + adversarial security tests. |
-| **M2 — Runtime Reliability & Execution** | Pending | — | Unified `runtime_proc.py`, `dag.py`, `storage.py`, thread-safe context, Python 3.9 `tomllib` fix. |
+| **M0 — Investigation & Baseline** | **DONE** | `91a9089` | Repo & 542-test baseline verified; `SEC-01..05` & `REL-01..06` confirmed; external skills pinned/reviewed; 3 specialist audit subagents completed; all 10 docs under `docs/engineering/` committed & pushed. |
+| **M1 — Critical Security Hardening** | **DONE** | Committing now | Delivered `omnicli/security.py`, `SECURITY.md`, fail-closed verification sandbox (`safecmd.py`), injection/env/permission/redaction/git/office/export/review hardening, and `tests/test_security.py` (27 tests). Full host suite: `569 tests in 59.114s -> OK`; `independent_reviewer` & `red_team_specialist` both returned **PASS**. |
+| **M2 — Runtime Reliability & Execution** | **NEXT** | — | Unified `runtime_proc.py`, `dag.py`, `storage.py`, thread-safe context, `Conductor` locking & Python 3.9 `tomllib` fix. |
 | **M3 — Clean Modular Architecture** | Pending | — | Incremental decomposition of `conductor.py`, `chat.py`, `export.py`, `doctor.py`, `agents.py`, `status.py`, `logs.py`. |
 | **M4 — Intelligent Routing & Eval Harness** | Pending | — | Weighted evidence-based routing + reproducible offline benchmark harness. |
 | **M5 — Performance Engineering** | Pending | — | Startup/import/DAG/regex profiling + measured optimizations -> `BENCHMARK_RESULTS.md`. |

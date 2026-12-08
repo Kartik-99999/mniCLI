@@ -33,11 +33,15 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+from omnicli import security
 
 TEST_MODULES = {"unittest", "pytest", "py_compile", "compileall", "doctest"}
 # modules that install, serve, fetch or execute code from their arguments: refused even at plan time
@@ -45,15 +49,17 @@ TEST_MODULES = {"unittest", "pytest", "py_compile", "compileall", "doctest"}
 RISKY_MODULES = {"pip", "ensurepip", "venv", "virtualenv", "http", "urllib", "smtplib", "smtpd", "ftplib",
                  "telnetlib", "socketserver", "xmlrpc", "webbrowser", "pydoc", "timeit", "cProfile", "profile",
                  "trace", "pdb", "code", "runpy", "site", "zipapp", "asyncio", "idlelib", "turtledemo",
-                 "pipx", "uv", "poetry", "twine", "build", "setuptools", "distutils"}
-_PY_FLAGS = {"-B", "-u", "-q", "-I", "-s", "-E"}
+                 "pipx", "uv", "poetry", "twine", "build", "setuptools", "distutils",
+                 "tarfile", "zipfile", "lib2to3", "fileinput", "shutil", "ctypes", "test",
+                 "antigravity", "marshal", "pickle", "shelve"}
+_PY_FLAGS = {"-B", "-u", "-q", "-s", "-E"}
 _PKG_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
 _SUBCOMMANDS = {
     "deno": {"test"}, "go": {"test", "vet", "build"}, "cargo": {"test", "check", "build", "clippy", "fmt"},
     "mvn": {"test", "verify", "compile", "package"}, "gradle": {"test", "check", "build"},
     "swift": {"test", "build"}, "dotnet": {"test", "build"},
 }
-_FREE_ARGS = {  # programs whose arguments are only path-checked
+_FREE_ARGS = {  # programs with explicit flag/path checks
     "test", "[", "grep", "diff", "cmp", "ls", "wc", "head", "tail", "sort", "uniq", "cat", "true", "false",
     "pytest", "jest", "vitest", "mocha", "ruff", "mypy", "flake8", "eslint", "tsc", "rspec", "phpunit", "make",
 }
@@ -65,6 +71,49 @@ _DEV_NULL = "/dev/null"
 _WORD = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]*$")
 _MODULE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_MAX_OUTPUT_BYTES = 1_000_000
+
+_PKG_FORBIDDEN_FLAGS = {
+    "--script-shell", "--shell", "--userconfig", "--globalconfig", "--preload", "--require", "-r", "--eval", "-e",
+    "--exec",
+}
+_MAKE_FORBIDDEN_FLAGS = {
+    "-f", "--file", "--makefile", "-e", "--environment-overrides", "-E", "--eval",
+    "-C", "--directory", "-I", "--include-dir", "-W", "--what-if", "--assume-new", "--new-file",
+}
+_GO_FORBIDDEN_FLAGS = {
+    "-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool",
+    "-modfile", "--modfile", "-overlay", "--overlay", "-C", "-pkgdir", "--pkgdir",
+    "-o", "--output",
+}
+_BUILD_TOOL_FORBIDDEN_FLAGS = {
+    "-f", "--file", "-s", "--settings", "-gs", "--global-settings", "-t", "--toolchains",
+    "-I", "--init-script", "-g", "--gradle-user-home", "-p", "--project-dir",
+    "--include-build", "-b", "--build-file", "-c", "--settings-file",
+    "--package-path", "--scratch-path", "--config-path",
+}
+_DOTNET_FORBIDDEN_FLAGS = {
+    "-s", "--settings", "--run-settings", "--test-adapter-path", "-a",
+    "--logger", "-l", "-o", "--output", "-p", "--property", "--artifacts-path",
+}
+_DENO_FORBIDDEN_FLAGS = {
+    "-A", "--allow-all", "--allow-run", "--allow-write", "--allow-net", "--allow-ffi",
+    "--allow-env", "--allow-sys", "--eval", "--preload", "--config", "-c", "--import-map",
+}
+_CARGO_FORBIDDEN_FLAGS = {"--config", "--manifest-path", "--target-dir", "-Z"}
+_STREAM_UTILITY_TOOLS = {"test", "[", "grep", "diff", "cmp", "ls", "wc", "head", "tail", "sort", "uniq", "cat", "true", "false"}
+_RUNNER_FORBIDDEN_FLAGS = {
+    "-p", "-c", "--config", "--config-file", "--rootdir", "--confcutdir", "--basetemp", "--import-mode",
+    "--override-ini", "--plugin", "--plugins", "--require", "--bootstrap", "--python-executable", "--init-script",
+    "--globalsetup", "--setupfiles", "--setupfilesafterenv", "--rulesdir", "--rules-dir",
+    "--fix", "--fix-dry-run", "--write", "-w", "--compress-program", "--files0-from",
+    "--files-from", "--exclude-from", "--eval", "--preload", "-f", "--project",
+    "--output-file", "--out",
+}
+_UTILITY_FORBIDDEN_FLAGS = {
+    "--compress-program", "--files0-from", "--files-from", "--exclude-from",
+    "--from-file", "--to-file",
+}
 
 
 class Seg:
@@ -87,8 +136,8 @@ def parse_command(cmd: str) -> Tuple[Optional[List[Tuple[str, Pipeline]]], str]:
     text = (cmd or "").strip()
     if not text:
         return None, "empty command"
-    for bad, why in (("\n", "multiple lines"), ("\r", "multiple lines"), ("`", "backticks"),
-                     ("$", "shell variables or $(...)"), (";", "';'")):
+    for bad, why in (("\x00", "null bytes"), ("\n", "multiple lines"), ("\r", "multiple lines"),
+                     ("`", "backticks"), ("$", "shell variables or $(...)"), (";", "';'")):
         if bad in text:
             return None, f"uses {why}"
     try:
@@ -148,6 +197,9 @@ def _path_problem(arg: str, launcher: bool) -> Optional[str]:
     pieces = [arg]
     if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
         pieces.append(arg[2:])  # -I/etc, -o/tmp/x
+        for i in range(1, len(arg)):
+            if arg[i] == "/" or arg[i:].startswith("~"):
+                pieces.append(arg[i:])
     for sep in ("=", ":", ","):
         pieces += [p for piece in list(pieces) for p in piece.split(sep)]
     for piece in pieces:
@@ -156,20 +208,88 @@ def _path_problem(arg: str, launcher: bool) -> Optional[str]:
     return None
 
 
+def _forbidden_flag(args: List[str], forbidden: set, *, skip_jvm_props: bool = False) -> Optional[str]:
+    long_banned = {f.lower() for f in forbidden if f.startswith("--")}
+    short_banned = {f for f in forbidden if f.startswith("-") and not f.startswith("--")}
+    for a in args:
+        if not a.startswith("-"):
+            continue
+        raw_head = a.split("=", 1)[0].split(":", 1)[0]
+        if raw_head.startswith("--"):
+            if raw_head.lower() in long_banned:
+                return f"uses disallowed option '{a}'"
+            continue
+        if len(raw_head) > 1 and raw_head[1:].isdigit():
+            continue
+        if raw_head in short_banned:
+            return f"uses disallowed option '{a}'"
+        if skip_jvm_props and raw_head.startswith("-D"):
+            continue
+        if len(raw_head) > 2:
+            # Inspect bundled short options (e.g. -2f, -sf, -qp, -uo), continuing past digits
+            for ch in raw_head[1:]:
+                if ch.isdigit():
+                    continue
+                if not ch.isalpha():
+                    break
+                opt = "-" + ch
+                if opt in short_banned:
+                    return f"uses disallowed option '{a}'"
+    return None
+
+
+def _check_project_args(args: List[str], project: Optional[Path]) -> Optional[str]:
+    for a in args:
+        if a in ("", _DEV_NULL):
+            continue
+        candidates: List[str] = []
+        if a.startswith("-"):
+            for sep in ("=", ":"):
+                if sep in a:
+                    val = a.split(sep, 1)[1]
+                    if val and val != _DEV_NULL:
+                        candidates.append(val)
+            if not a.startswith("--") and "=" not in a and ":" not in a and len(a) > 2:
+                for i in range(2, len(a)):
+                    suf = a[i:]
+                    if suf and suf != _DEV_NULL:
+                        candidates.append(suf)
+            if not candidates:
+                continue
+        else:
+            candidates.append(a)
+        for cand_str in candidates:
+            rel_check = cand_str[:-3] if cand_str.endswith("/...") else cand_str
+            norm_parts = Path(rel_check.replace("\\", "/")).parts
+            if norm_parts and norm_parts[0] in {".git", ".omnicli"}:
+                return f"accesses protected directory '{a}'"
+            if project is not None:
+                cand = project / rel_check
+                if os.path.lexists(str(cand)) or security.has_symlink_component(rel_check, root=project):
+                    if not security.is_within(project, cand, allow_root=True, reject_symlinks=True):
+                        return f"refers to '{a}', which escapes project boundaries"
+    return None
+
+
 def _project_has_module(project: Path, module: str) -> bool:
     top = module.split(".")[0]
     for base in (project, project / "src"):
-        if (base / top).is_dir() or (base / f"{top}.py").is_file():
-            return True
+        mod_file = base / f"{top}.py"
+        if os.path.lexists(str(mod_file)):
+            if security.is_within(project, mod_file, reject_symlinks=True) and mod_file.is_file():
+                return True
+        mod_dir = base / top
+        if os.path.lexists(str(mod_dir)):
+            if security.is_within(project, mod_dir, reject_symlinks=True) and mod_dir.is_dir():
+                return True
     return False
 
 
 def _inside(project: Path, rel: str) -> bool:
     try:
-        target = (project / rel).resolve()
-        root = project.resolve()
-        return target.is_file() and root in target.parents
-    except OSError:
+        target = security.resolve_within(project, rel, allow_root=False, reject_symlinks=True)
+        return target.is_file()
+    except (security.SecurityError, OSError):
         return False
 
 
@@ -184,52 +304,119 @@ def _check_argv(prog: str, args: List[str], project: Optional[Path]) -> Optional
             if i + 1 >= len(args) or not _MODULE.match(args[i + 1]):
                 return "python -m needs a module name"
             module = args[i + 1]
-            if module.split(".")[0] in RISKY_MODULES:
+            top = module.split(".")[0]
+            if top in RISKY_MODULES:
                 return f"runs module '{module}', which can install, serve or execute code"
-            if module.split(".")[0] not in TEST_MODULES and project is not None \
-                    and not _project_has_module(project, module):
+            if top not in TEST_MODULES and project is not None and not _project_has_module(project, module):
                 return f"runs module '{module}', which is neither a test module nor part of the project"
+            trailing = args[i + 2:]
+            bad_flag = _forbidden_flag(trailing, _RUNNER_FORBIDDEN_FLAGS | {"-o"})
+            if bad_flag:
+                return bad_flag
+            return _check_project_args(trailing, project)
         elif args[i].startswith("-"):
             return f"uses python option '{args[i]}' (only -m <module> or a script file is allowed)"
         elif not args[i].endswith(".py"):
             return f"runs '{args[i]}' with python (only .py files in the project)"
         elif project is not None and not _inside(project, args[i]):
             return f"runs '{args[i]}', which isn't a file in the project"
-        return None
+        return _check_project_args(args[i + 1:], project)
     if prog == "node":
         if not args:
             return "node needs --test or a script"
         if args[0] == "--test":
             extra = [a for a in args[1:] if a.startswith("-")]
-            return f"uses node option '{extra[0]}' after --test (only test file paths)" if extra else None
+            if extra:
+                return f"uses node option '{extra[0]}' after --test (only test file paths)"
+            return _check_project_args(args[1:], project)
         if args[0].startswith("-"):
             return f"uses node option '{args[0]}' (only --test or a script file is allowed)"
         if not args[0].endswith((".js", ".mjs", ".cjs")):
             return f"runs '{args[0]}' with node (only .js files in the project)"
         if project is not None and not _inside(project, args[0]):
             return f"runs '{args[0]}', which isn't a file in the project"
-        return None
+        return _check_project_args(args[1:], project)
     if prog in _PKG_RUNNERS:
         if not args:
             return f"{prog} needs 'test' or 'run <script>'"
+        bad_flag = _forbidden_flag(args[1:], _PKG_FORBIDDEN_FLAGS)
+        if bad_flag:
+            return bad_flag
+        if any("=" in a for a in args[1:] if a.startswith("--") and not a.startswith("--watch=")):
+            return f"{prog} disallowed flag assignment"
         if args[0] in ("test", "t"):
-            return None
+            return _check_project_args(args[1:], project)
         if args[0] in ("run", "run-script") and len(args) > 1 and _WORD.match(args[1]):
-            return None
+            return _check_project_args(args[2:], project)
         return f"runs '{prog} {args[0]}' (only '{prog} test' or '{prog} run <script>' is allowed)"
     if prog == "npx":
         if not args or args[0] not in NPX_TOOLS:
             return "npx may only run a known test tool"
-        if project is not None and not (project / "node_modules" / ".bin" / args[0]).exists():
-            return f"npx {args[0]} isn't installed in the project (it would be downloaded)"
-        return None
+        tool = args[0]
+        if project is not None:
+            tool_bin = project / "node_modules" / ".bin" / tool
+            if not os.path.lexists(str(tool_bin)) or not security.is_within(project, tool_bin, reject_symlinks=False):
+                return f"npx {tool} isn't installed in the project (it would be downloaded)"
+        if tool == "playwright" and (len(args) < 2 or args[1] != "test"):
+            return "npx playwright may only run 'test'"
+        trailing = args[1:]
+        bad_flag = _forbidden_flag(trailing, _RUNNER_FORBIDDEN_FLAGS | _PKG_FORBIDDEN_FLAGS | {"-r", "-y", "--yes", "--call"})
+        if bad_flag:
+            return bad_flag
+        return _check_project_args(trailing, project)
     if prog in _SUBCOMMANDS:
         if not args or args[0] not in _SUBCOMMANDS[prog]:
             return f"runs '{prog} {args[0] if args else ''}' (allowed: {', '.join(sorted(_SUBCOMMANDS[prog]))})"
-        if prog == "go" and any("@" in a for a in args):
-            return "fetches a Go module version (@)"
-        return None
-    return None  # _FREE_ARGS: arguments are only path-checked
+        trailing = args[1:]
+        if prog == "go":
+            if any("@" in a for a in args):
+                return "fetches a Go module version (@)"
+            bad_flag = _forbidden_flag(trailing, _GO_FORBIDDEN_FLAGS)
+            if bad_flag:
+                return bad_flag
+        elif prog == "deno":
+            bad_flag = _forbidden_flag(trailing, _DENO_FORBIDDEN_FLAGS)
+            if bad_flag:
+                return bad_flag
+        elif prog == "cargo":
+            bad_flag = _forbidden_flag(trailing, _CARGO_FORBIDDEN_FLAGS)
+            if bad_flag:
+                return bad_flag
+        elif prog in ("mvn", "gradle", "swift"):
+            if prog == "mvn" and any(":" in a and not a.startswith("-D") for a in trailing):
+                return "runs explicit Maven plugin goal"
+            bad_flag = _forbidden_flag(trailing, _BUILD_TOOL_FORBIDDEN_FLAGS, skip_jvm_props=(prog in ("mvn", "gradle")))
+            if bad_flag:
+                return bad_flag
+        elif prog == "dotnet":
+            bad_flag = _forbidden_flag(trailing, _DOTNET_FORBIDDEN_FLAGS)
+            if bad_flag:
+                return bad_flag
+        return _check_project_args(trailing, project)
+    if prog == "make":
+        if any("=" in a for a in args):
+            return "make variable overrides are not allowed"
+        bad_flag = _forbidden_flag(args, _MAKE_FORBIDDEN_FLAGS)
+        if bad_flag:
+            return bad_flag
+        return _check_project_args(args, project)
+    if prog in _STREAM_UTILITY_TOOLS:
+        banned = set(_UTILITY_FORBIDDEN_FLAGS)
+        if prog == "sort":
+            banned |= {"-o", "--output"}
+        elif prog == "grep":
+            banned |= {"-f", "--file"}
+        bad_flag = _forbidden_flag(args, banned)
+        if bad_flag:
+            return bad_flag
+        return _check_project_args(args, project)
+    extra_ban = {"-o", "--output"}
+    if prog in ("jest", "vitest", "mocha", "eslint", "rspec"):
+        extra_ban.add("-r")
+    bad_flag = _forbidden_flag(args, _RUNNER_FORBIDDEN_FLAGS | extra_ban)
+    if bad_flag:
+        return bad_flag
+    return _check_project_args(args, project)
 
 
 def check_verify_command(cmd: str, project_dir=None) -> Tuple[bool, str]:
@@ -268,38 +455,98 @@ def verify_allowed(cmd: str, policy: str = "strict", project_dir=None) -> Tuple[
 
 # --------------------------------------------------------------------------- sandbox
 
-_HOME_TOOLCHAIN_READ = ["Library/Python", "Library/Caches", ".cache", ".npm", ".pyenv", ".nvm", ".cargo",
+_HOME_TOOLCHAIN_READ = ["Library/Python", ".pyenv", ".nvm", ".cargo",
                         ".rustup", "go", ".local/lib", ".deno", ".bun", ".gradle", ".m2", "Library/pnpm",
                         ".volta", ".asdf"]
 _HOME_TOOLCHAIN_EXEC = ["Library/Python", ".pyenv", ".nvm", ".cargo/bin", ".rustup", "go/bin", ".deno/bin", ".bun/bin",
                         ".volta", ".asdf", "Library/pnpm"]
-_DENIED_TOOLS = ["/usr/bin/security", "/usr/bin/osascript", "/usr/bin/open", "/usr/bin/curl", "/usr/bin/ssh",
-                 "/usr/bin/scp", "/usr/bin/sftp", "/usr/bin/nc", "/usr/bin/ftp", "/usr/bin/git"]
+_DENIED_TOOLS = [
+    "/usr/bin/security", "/usr/bin/osascript", "/usr/bin/open", "/usr/bin/curl", "/usr/bin/ssh",
+    "/usr/bin/scp", "/usr/bin/sftp", "/usr/bin/nc", "/usr/bin/ftp", "/usr/bin/git",
+    "/usr/bin/pbpaste", "/usr/bin/defaults",
+    "/opt/homebrew/bin/git", "/opt/homebrew/bin/curl", "/usr/local/bin/git", "/usr/local/bin/curl",
+]
+_HOME_SECRET_SUBPATHS = [".ssh", ".aws", ".gnupg", ".kube", ".omnicli"]
+_HOME_SECRET_LITERALS = [
+    ".cargo/credentials", ".cargo/credentials.toml", ".m2/settings.xml",
+    ".gradle/gradle.properties", ".npmrc", ".netrc", ".pypirc", ".git-credentials",
+]
 
 
 def _sb_quote(path) -> str:
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def sandbox_prefix(project_dir) -> Optional[List[str]]:
-    """["sandbox-exec", "-p", profile] for macOS, or None when no sandbox is available."""
-    if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
-        return None
-    home = Path.home()
-    project = Path(project_dir).resolve()
-    sub = lambda paths: " ".join(f"(subpath {_sb_quote(p)})" for p in paths)
-    readable = [project] + [home / p for p in _HOME_TOOLCHAIN_READ]
-    runnable = [project] + [home / p for p in _HOME_TOOLCHAIN_EXEC]
-    writable = [project, Path("/private/var/folders"), Path("/private") / "tmp", Path("/dev"),
-                home / "Library" / "Caches", home / ".cache", home / ".npm"]
-    denied_tools = " ".join(f"(literal {_sb_quote(t)})" for t in _DENIED_TOOLS)
-    profile = ("(version 1)(allow default)(deny network*)"
-               f"(deny file-read-data (subpath {_sb_quote(home)}))"
-               f"(allow file-read-data {sub(readable)})"
-               f"(deny process-exec (subpath {_sb_quote(home)}) {denied_tools})"
-               f"(allow process-exec {sub(runnable)})"
-               f"(deny file-write* (require-not (require-any {sub(writable)})))")
-    return ["sandbox-exec", "-p", profile]
+def sandbox_prefix(project_dir, ephemeral_tmp: Optional[Path] = None) -> Optional[List[str]]:
+    """OS sandbox argv prefix (macOS sandbox-exec or Linux bwrap), or None if unavailable."""
+    project = Path(os.path.realpath(str(Path(project_dir).expanduser())))
+    if sys.platform == "darwin":
+        if not shutil.which("sandbox-exec"):
+            return None
+        home = Path(os.path.realpath(str(Path.home())))
+        sub = lambda paths: " ".join(f"(subpath {_sb_quote(p)})" for p in paths)
+        lit = lambda paths: " ".join(f"(literal {_sb_quote(p)})" for p in paths)
+        readable = [project] + [home / p for p in _HOME_TOOLCHAIN_READ]
+        if ephemeral_tmp is not None:
+            readable.append(Path(os.path.realpath(str(ephemeral_tmp))))
+        runnable = [project] + [home / p for p in _HOME_TOOLCHAIN_EXEC]
+        writable = [project, Path("/dev")]
+        if ephemeral_tmp is not None:
+            writable.append(Path(os.path.realpath(str(ephemeral_tmp))))
+        else:
+            writable.extend([Path("/private/var/folders"), Path("/private") / "tmp"])
+        denied_tools = lit(_DENIED_TOOLS)
+        denied_home_subs = sub([home / p for p in _HOME_SECRET_SUBPATHS])
+        denied_home_lits = lit([home / p for p in _HOME_SECRET_LITERALS])
+        protected_proj = sub([project / ".git", project / ".omnicli"])
+        profile = (
+            "(version 1)(allow default)(deny network*)"
+            f"(deny file-read-data (subpath {_sb_quote(home)}))"
+            f"(deny file-read-metadata {denied_home_subs})"
+            f"(allow file-read-data {sub(readable)})"
+            f"(deny file-read-data {denied_home_subs} {denied_home_lits})"
+            f"(deny process-exec (subpath {_sb_quote(home)}) {denied_tools})"
+            f"(allow process-exec {sub(runnable)})"
+            f"(deny process-exec {protected_proj})"
+            f"(deny file-write* (require-not (require-any {sub(writable)})))"
+            f"(deny file-write* {protected_proj})"
+        )
+        return ["sandbox-exec", "-p", profile]
+    if sys.platform.startswith("linux"):
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            return None
+        home = Path(os.path.realpath(str(Path.home())))
+        cmd = [
+            bwrap, "--unshare-all", "--die-with-parent",
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", str(home),
+        ]
+        def _safe_real_exists(p: Path) -> bool:
+            try:
+                return (not os.path.islink(str(p))) and p.exists()
+            except OSError:
+                return False
+
+        for sub_rel in _HOME_TOOLCHAIN_READ:
+            src = home / sub_rel
+            if _safe_real_exists(src):
+                cmd.extend(["--ro-bind", str(src), str(src)])
+        for lit_rel in _HOME_SECRET_LITERALS:
+            dst = home / lit_rel
+            if _safe_real_exists(dst):
+                cmd.extend(["--ro-bind", "/dev/null", str(dst)])
+        cmd.extend(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
+        if ephemeral_tmp is not None:
+            etmp = Path(os.path.realpath(str(ephemeral_tmp)))
+            cmd.extend(["--bind", str(etmp), str(etmp)])
+        cmd.extend(["--bind", str(project), str(project)])
+        for guard in (project / ".git", project / ".omnicli"):
+            if _safe_real_exists(guard):
+                cmd.extend(["--ro-bind", str(guard), str(guard)])
+        cmd.append("--")
+        return cmd
+    return None
 
 
 def sandbox_argv(cmd: str, project_dir) -> Optional[List[str]]:
@@ -310,66 +557,136 @@ def sandbox_argv(cmd: str, project_dir) -> Optional[List[str]]:
 
 # --------------------------------------------------------------------------- execution (no shell)
 
+def _kill_proc_group(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            p.kill()
+        except OSError:
+            pass
+    try:
+        p.wait(timeout=1.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _run_pipeline(pipe: Pipeline, cwd: Path, env, prefix: Optional[List[str]], deadline: float) -> Tuple[int, str]:
     """Run one pipeline (a | b | c) without a shell. stderr goes to a temp file so no pipe can deadlock."""
-    import tempfile
-    procs = []
+    procs: List[subprocess.Popen] = []
     errfile = tempfile.TemporaryFile(mode="w+")
     prev_stdout = subprocess.DEVNULL
     try:
+        search_path = (env or {}).get("PATH")
         for n, seg in enumerate(pipe.segs):
-            exe = shutil.which(seg.argv[0], path=(env or {}).get("PATH")) or shutil.which(seg.argv[0])
+            exe = shutil.which(seg.argv[0], path=search_path)
+            if not exe and env is None:
+                exe = shutil.which(seg.argv[0])
             if not exe:
+                for earlier in procs:
+                    _kill_proc_group(earlier)
                 return 127, f"{seg.argv[0]}: command not found"
             last = n == len(pipe.segs) - 1
             stdout = subprocess.DEVNULL if seg.out_null else subprocess.PIPE
             stderr = subprocess.DEVNULL if seg.err_null else (subprocess.STDOUT if seg.err_to_out else errfile)
-            p = subprocess.Popen((prefix or []) + [exe] + seg.argv[1:], cwd=str(cwd), env=env, stdin=prev_stdout,
-                                 stdout=stdout, stderr=stderr, text=True)
+            p = subprocess.Popen(
+                (prefix or []) + [exe] + seg.argv[1:],
+                cwd=str(cwd),
+                env=env,
+                stdin=prev_stdout,
+                stdout=stdout,
+                stderr=stderr,
+                text=True,
+                start_new_session=True,
+            )
             if hasattr(prev_stdout, "close"):
                 prev_stdout.close()  # the previous process gets SIGPIPE if this one stops reading
             procs.append(p)
             prev_stdout = p.stdout if (not last and p.stdout is not None) else subprocess.DEVNULL
-        out, _ = procs[-1].communicate(timeout=max(0.1, deadline - time.time()))
+        out, _ = procs[-1].communicate(timeout=max(0.05, deadline - time.time()))
         for p in procs[:-1]:
-            p.wait(timeout=max(0.1, deadline - time.time()))
+            p.wait(timeout=max(0.05, deadline - time.time()))
         errfile.seek(0)
-        return procs[-1].returncode, (out or "") + errfile.read()
+        return procs[-1].returncode, ((out or "") + errfile.read())[:_MAX_OUTPUT_BYTES]
     except subprocess.TimeoutExpired:
         for p in procs:
-            p.kill()
+            _kill_proc_group(p)
         return 124, "verify command timed out"
     finally:
+        if hasattr(prev_stdout, "close"):
+            try:
+                prev_stdout.close()
+            except OSError:
+                pass
         errfile.close()
+
+
+def _sandbox_prefix_compat(cwd: Path, tmp_dir: Optional[Path]) -> Optional[List[str]]:
+    try:
+        return sandbox_prefix(cwd, ephemeral_tmp=tmp_dir)
+    except TypeError:
+        return sandbox_prefix(cwd)
 
 
 def run_verify_command(cmd: str, cwd, env=None, timeout: float = 600, policy: str = "strict",
                        sandbox: bool = True) -> Tuple[int, str]:
-    """Run a verify command. strict: validated argvs executed WITHOUT a shell (each sandboxed on macOS).
-    trust: the raw text via /bin/sh (sandboxed unless sandbox=False). Returns (exit code, output)."""
+    """Run a verify command. strict: validated argvs executed WITHOUT a shell (fail-closed sandbox).
+    trust: the raw text via /bin/sh (still sandboxed unless sandbox=False). Returns (exit code, output)."""
     cwd = Path(cwd)
+    base_env = dict(env) if env is not None else security.filtered_env()
     deadline = time.time() + timeout
-    prefix = sandbox_prefix(cwd) if sandbox else None
-    if str(policy or "strict").lower() == "trust":
-        argv = (prefix or []) + ["/bin/sh", "-c", cmd]
-        try:
-            r = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout,
-                               stdin=subprocess.DEVNULL)
-            return r.returncode, (r.stdout or "") + (r.stderr or "")
-        except subprocess.TimeoutExpired:
-            return 124, "verify command timed out"
-    ok, why = check_verify_command(cmd, cwd)
-    if not ok:
-        return 126, f"not run: the command {why}"
-    chain, _ = parse_command(cmd)
-    status, output = 0, []
-    for joiner, pipe in chain:
-        if (joiner == "&&" and status != 0) or (joiner == "||" and status == 0):
-            continue
-        status, out = _run_pipeline(pipe, cwd, env, prefix, deadline)
-        if pipe.negate:
-            status = 0 if status != 0 else 1
-        output.append(out)
-        if status == 124 and "timed out" in out:
-            break
-    return status, "".join(output)
+    with tempfile.TemporaryDirectory(prefix="omnicli-vfy-") as tmp_str:
+        tmp_path = Path(os.path.realpath(tmp_str))
+        if sandbox:
+            base_env["TMPDIR"] = str(tmp_path)
+            base_env["TEMP"] = str(tmp_path)
+            base_env["TMP"] = str(tmp_path)
+            base_env["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+            base_env["PIP_CACHE_DIR"] = str(tmp_path / "pip-cache")
+            base_env["NPM_CONFIG_CACHE"] = str(tmp_path / "npm-cache")
+            prefix = _sandbox_prefix_compat(cwd, tmp_path)
+            if prefix is None:
+                return 126, (
+                    "not run: verification sandbox (verify_sandbox=true) is unavailable on this host; "
+                    "run in an isolated container and set verify_sandbox=false to explicitly opt out"
+                )
+        else:
+            prefix = None
+
+        if str(policy or "strict").lower() == "trust":
+            argv = (prefix or []) + ["/bin/sh", "-c", cmd]
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(cwd),
+                    env=base_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                out, err = proc.communicate(timeout=timeout)
+                return proc.returncode, ((out or "") + (err or ""))[:_MAX_OUTPUT_BYTES]
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    _kill_proc_group(proc)
+                return 124, "verify command timed out"
+        ok, why = check_verify_command(cmd, cwd)
+        if not ok:
+            return 126, f"not run: the command {why}"
+        chain, why = parse_command(cmd)
+        if chain is None:
+            return 126, f"not run: the command {why}"
+        status, output = 0, []
+        for joiner, pipe in chain:
+            if (joiner == "&&" and status != 0) or (joiner == "||" and status == 0):
+                continue
+            status, out = _run_pipeline(pipe, cwd, base_env, prefix, deadline)
+            output.append(out)
+            if status == 124 and "timed out" in out:
+                break
+            if pipe.negate:
+                status = 0 if status != 0 else 1
+        return status, "".join(output)[:_MAX_OUTPUT_BYTES]

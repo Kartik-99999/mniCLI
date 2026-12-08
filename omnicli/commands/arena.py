@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from omnicli import agents, runs, settings, workflows
+from omnicli import agents, runs, security, settings, workflows
 from omnicli.conductor import MAX_DIFF_CHARS, Task, TeamConfig, build_worker_prompt
 from omnicli.ui import BADGE_INFO, c_bold, c_cyan
 
@@ -36,7 +36,15 @@ def anonymize_candidates(results, rng=None):
 
 
 def _git(root, *args, **kwargs):
-    return subprocess.run(["git"] + list(args), cwd=str(root), capture_output=True, text=True, **kwargs)
+    env = kwargs.pop("env", None) or security.safe_git_env()
+    return subprocess.run(
+        security.safe_git_argv(*args),
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
 
 
 def run_arena(ref, task_id, agent_names, lead=None):
@@ -201,11 +209,22 @@ USER WORKFLOWS:
             raise ValueError("could not prepare the winning changes: {}".format((made.stderr or made.stdout).strip()))
         patch = made.stdout
         if patch:
+            # Verify no external symlink is staged in the winning tree before applying
+            raw_tree = _git(root, "diff", "--raw", "-z", "HEAD", chosen["tree"]).stdout
+            toks = [t for t in raw_tree.split("\0") if t]
+            idx = 0
+            while idx + 1 < len(toks):
+                if toks[idx].startswith(":"):
+                    parts = toks[idx][1:].split()
+                    if len(parts) >= 2 and parts[1] == "120000":
+                        raise ValueError("refusing symlink modification in arena patch: {}".format(toks[idx + 1]))
+                    idx += 2
+                else:
+                    idx += 1
             applied = _git(root, "apply", "--index", "--binary", "-", input=patch)
             if applied.returncode:
                 raise ValueError("could not apply the winning patch: {}".format((applied.stderr or applied.stdout).strip()))
-        result_dir = project / ".omnicli" / "team" / "arena-results"
-        result_dir.mkdir(parents=True, exist_ok=True)
+        result_dir = security.ensure_private_dir(project / ".omnicli" / "team" / "arena-results", mode=0o700)
         record = {"task": task_id, "base": head_id, "undid_task_commit": task_commit or "",
                   "winner": chosen["agent"], "blind_label": chosen_label, "winner_tree": chosen["tree"],
                   "preserved_checks": preserve,
@@ -216,8 +235,12 @@ USER WORKFLOWS:
                                   "issues": row.get("issues", {}),
                                   "error": row.get("error", ""), "summary": row.get("summary", "")[:2000]}
                                  for label, row in blind.items()]}
-        (result_dir / "{}.json".format(datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))).write_text(
-            json.dumps(record, indent=2), encoding="utf-8")
+        security.atomic_write_json(
+            result_dir / "{}.json".format(datetime.datetime.now().strftime("%Y%m%d-%H%M%S")),
+            record,
+            mode=0o600,
+            private_parent=True,
+        )
         return record
     finally:
         for name in ["baseline"] + ["candidate-{}".format(i + 1) for i in range(len(agent_names))]:

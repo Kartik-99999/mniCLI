@@ -1,6 +1,8 @@
 """Local animated office view for a live OmniCLI team run."""
 
 import argparse
+import base64
+import hashlib
 import hmac
 import json
 import os
@@ -13,14 +15,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from omnicli import paths
+from omnicli import paths, security
 from omnicli.commands import status
 
 NAMES = ["office"]
 
 ASSETS = Path(__file__).with_name("office_assets")
 SCENE_FILES = ["scene_office.js", "scene_cricket.js"]  # order = order in the scene picker
-ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _csp_hash(content: str) -> str:
+    digest = hashlib.sha256(content.encode("utf-8")).digest()
+    return "'sha256-{}'".format(base64.b64encode(digest).decode("ascii"))
 
 PAGE_TEMPLATE = """<!doctype html>
 <html lang="en">
@@ -49,19 +56,38 @@ PAGE_TEMPLATE = """<!doctype html>
 </html>"""
 
 
-def build_page() -> str:
-    """The whole page as one document: CSS and JS are inlined (the CSP allows no external files)."""
+def build_page_with_csp():
+    """Return (html, csp_header_value) with strict SHA-256 script hashes (style-src permits dynamic scene styles)."""
     css = (ASSETS / "office.css").read_text(encoding="utf-8")
+    if "</style" in css.lower():
+        raise ValueError("office asset office.css must not contain a closing style tag")
+    script_hashes = []
     scripts = []
     for name in ["base.js"] + SCENE_FILES:
         js = (ASSETS / name).read_text(encoding="utf-8")
-        if "</script" in js.lower() or "</style" in css.lower():
-            raise ValueError("office asset {} must not contain a closing script/style tag".format(name))
-        scripts.append("<script>\n{}\n</script>".format(js))
-    return PAGE_TEMPLATE.replace("{css}", css).replace("{scripts}", "\n".join(scripts))
+        if "</script" in js.lower():
+            raise ValueError("office asset {} must not contain a closing script tag".format(name))
+        script_hashes.append(_csp_hash(js))
+        scripts.append("<script>{}</script>".format(js))
+    boot_js = "OmniOffice.start();"
+    script_hashes.append(_csp_hash(boot_js))
+    html = PAGE_TEMPLATE.replace("{css}", css).replace("{scripts}", "\n".join(scripts))
+    csp = (
+        "default-src 'none'; "
+        f"script-src {' '.join(script_hashes)}; "
+        "style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'; object-src 'none'"
+    )
+    return html, csp
 
 
-OFFICE_HTML = build_page()
+def build_page() -> str:
+    """The whole page as one document: CSS and JS are inlined (the CSP uses exact SHA-256 hashes)."""
+    return build_page_with_csp()[0]
+
+
+OFFICE_HTML, OFFICE_CSP = build_page_with_csp()
 
 
 def add_parser(subparsers):
@@ -77,24 +103,19 @@ KEY_HEADER = "X-OmniCLI-Key"
 
 
 def access_key():
-    """The secret the page must send to read run data. Kept in ~/.omnicli/office_key (owner-only), so the
-    link stays the same across sessions while other programs and users on this machine can't read the data."""
+    """Owner-only access secret in ~/.omnicli/office_key (reused safely via atomic 0o600 write)."""
     path = paths.omni_home() / "office_key"
     try:
-        key = path.read_text(encoding="utf-8").strip()
-        if len(key) >= 32 and re.fullmatch(r"[A-Za-z0-9_-]+", key):
-            if path.stat().st_mode & 0o077:
-                os.chmod(str(path), 0o600)
-            return key
-    except OSError:
+        if path.exists():
+            security.verify_owner_and_perms(path, fix_perms=True, allow_missing=False)
+            raw, _t, _s = security.safe_read_text(path, max_bytes=256, reject_symlinks=True, allow_missing=False)
+            key = raw.strip()
+            if len(key) >= 32 and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+                return key
+    except (OSError, security.SecurityError):
         pass
     key = secrets.token_urlsafe(32)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name("office_key.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(key)
-    os.replace(str(tmp), str(path))
+    security.atomic_write_text(path, key, mode=0o600, private_parent=True)
     return key
 
 
@@ -103,40 +124,67 @@ def page_url(port, key):
     return "http://127.0.0.1:{}/#key={}".format(port, key)
 
 
-_SECRET_RES = [
-    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),   # JWT
-]
-_SECRET_ASSIGN = re.compile(r"(?i)\b([\w.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|credential)[\w.-]*)"
-                            r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
-
-
 def redact(text):
-    """Hide things that look like credentials in agent output shown on the page."""
-    text = str(text or "")
-    for rx in _SECRET_RES:
-        text = rx.sub("<redacted>", text)
-    return _SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    """Hide credentials, API keys, tokens, and DSN passwords shown in the office dashboard."""
+    return security.redact_secrets(text, redact_paths=False, redact_emails=False)
+
+
+def _valid_local_host(raw_host: str) -> bool:
+    if not raw_host:
+        return False
+    value = raw_host.strip().lower()
+    if value.startswith("["):
+        if "]" not in value:
+            return False
+        host_part, _, rest = value[1:].partition("]")
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+        return host_part in ALLOWED_HOSTS
+    if ":" in value:
+        host_part, port_part = value.rsplit(":", 1)
+        if not port_part.isdigit():
+            return False
+        return host_part in ALLOWED_HOSTS
+    return value in ALLOWED_HOSTS
+
+
+def _valid_loopback_origin(origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in ALLOWED_HOSTS
 
 
 def _handler_for(project_dir, fallback=None, key=None):
     """project_dir may be a path or a zero-argument callable returning one (or None), so a long-lived
-    server (the one chat starts) can follow the chat's current project. fallback(project) returns a
-    snapshot to show when there is no team run yet (or None for the classic 503)."""
+    server (the one chat starts) can follow the chat's current project. Fail closed if key is absent."""
+    expected_key = key if isinstance(key, str) and len(key) >= 16 else ""
+
     def current_project():
         return project_dir() if callable(project_dir) else project_dir
 
     class OfficeHandler(BaseHTTPRequestHandler):
+        timeout = 5.0
+
         def do_GET(self):
-            # Only answer requests addressed to this machine by name/IP: a web page that rebinds its
-            # own domain to 127.0.0.1 (DNS rebinding) sends a different Host and is refused.
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
-            if host not in ALLOWED_HOSTS:
+            # Only answer requests addressed to loopback with a valid host header.
+            if not _valid_local_host(self.headers.get("Host") or ""):
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Forbidden")
+                return
+            origin = self.headers.get("Origin")
+            if origin and not _valid_loopback_origin(origin):
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Forbidden")
+                return
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
                 self.send_response(403)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.end_headers()
@@ -152,8 +200,13 @@ def _handler_for(project_dir, fallback=None, key=None):
                 payload = OFFICE_HTML.encode("utf-8")
                 content_type = "text/html; charset=utf-8"
                 code = 200
-            elif path == "/snapshot" and key is not None and not hmac.compare_digest(
-                    (self.headers.get(KEY_HEADER) or "").encode("utf-8"), key.encode("utf-8")):
+            elif path == "/snapshot" and (
+                not expected_key
+                or not hmac.compare_digest(
+                    (self.headers.get(KEY_HEADER) or "").encode("utf-8"),
+                    expected_key.encode("utf-8"),
+                )
+            ):
                 payload = json.dumps({"error": "locked: open the link printed in your terminal"}).encode("utf-8")
                 content_type = "application/json; charset=utf-8"
                 code = 403
@@ -170,6 +223,7 @@ def _handler_for(project_dir, fallback=None, key=None):
                     content_type = "application/json; charset=utf-8"
                     code = 503
                 else:
+                    snapshot = security.redact_structure(snapshot, redact_paths=False, redact_emails=False)
                     payload = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
                     content_type = "application/json; charset=utf-8"
                     code = 200
@@ -182,8 +236,11 @@ def _handler_for(project_dir, fallback=None, key=None):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; "
-                             "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", OFFICE_CSP)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -198,10 +255,7 @@ def read_snapshot(project_dir):
     if state is None:
         return None
     snap = status.to_json(status.build_snapshot(project_dir, state))
-    for agent in snap.get("agents") or []:
-        if isinstance(agent, dict) and agent.get("latest_output"):
-            agent["latest_output"] = redact(agent["latest_output"])
-    return snap
+    return security.redact_structure(snap, redact_paths=False, redact_emails=False)
 
 
 def idle_snapshot(project_dir, lead, workers):

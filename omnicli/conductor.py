@@ -29,7 +29,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import os
 
 from omnicli import agents as ag
-from omnicli import ledger, workflows
+from omnicli import ledger, security, workflows
 from omnicli import runs as run_registry
 from omnicli.ui import (
     BADGE_FAILED,
@@ -54,9 +54,10 @@ IGNORE_DIRS = {
 GIT_EXCLUDES = [".omnicli/", "node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc",
                 ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".next/", ".DS_Store",
                 # never let a checkpoint commit secrets that happen to sit in the project folder
-                ".env", ".env.*", "!.env.example", "!.env.sample", "!.env.template",
+                ".env", ".env.*", ".envrc", "!.env.example", "!.env.sample", "!.env.template",
                 "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_ecdsa*", "id_ed25519*",
-                ".ssh/", ".aws/", ".npmrc", ".pypirc", ".netrc", "credentials.json", "service-account*.json",
+                ".ssh/", ".aws/", ".gcp/", ".kube/", ".npmrc", ".pypirc", ".netrc",
+                "credentials.json", "credentials.*", "*secret*.json", "secrets.*", "service-account*.json",
                 "*.tfstate", "*.tfstate.*"]
 PROBE_TOOLS = ["python3", "pip3", "pytest", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno",
                "go", "cargo", "java", "mvn", "gradle", "make", "docker", "ruby", "php", "swift",
@@ -159,6 +160,8 @@ def _norm_path(p: str) -> Optional[str]:
         if any(ch in part for ch in "*?["):
             break
         parts.append(part)
+    if parts and parts[0] in {".git", ".omnicli"}:
+        return None
     return "/".join(parts)
 
 
@@ -328,7 +331,7 @@ def list_tree(root: Path, max_entries: int = 150, max_depth: int = 4) -> str:
             if len(lines) >= max_entries:
                 lines.append("  ... (truncated)")
                 return
-            if p.name in IGNORE_DIRS or p.name == ".DS_Store":
+            if p.name in IGNORE_DIRS or p.name == ".DS_Store" or p.is_symlink():
                 continue
             rel = p.relative_to(root).as_posix()
             lines.append(rel + ("/" if p.is_dir() else ""))
@@ -342,8 +345,15 @@ def list_tree(root: Path, max_entries: int = 150, max_depth: int = 4) -> str:
 def uncommitted_paths(root: Path, limit: Optional[int] = None) -> List[str]:
     """List user/other-agent changes so the lead can keep its plan out of their files."""
     try:
-        result = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all"],
-                                cwd=str(root), capture_output=True, text=True, timeout=5)
+        result = subprocess.run(
+            security.safe_git_argv("status", "--porcelain", "-z", "--untracked-files=all", "--", "."),
+            cwd=str(root),
+            env=security.safe_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
     except Exception:
         return []
     if result.returncode:
@@ -376,7 +386,12 @@ def tool_report() -> Tuple[List[str], List[str]]:
     missing = [t for t in PROBE_TOOLS if t not in have]
     py = shutil.which("python3")
     for mod in PY_MODULES:
-        ok = bool(py) and subprocess.run([py, "-c", f"import {mod}"], capture_output=True).returncode == 0
+        ok = bool(py) and subprocess.run(
+            [py, "-c", f"import {mod}"],
+            env=security.filtered_env(allow_fake_env=False),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+        ).returncode == 0
         (have if ok else missing).append(f"python3 -m {mod}")
     return have, missing
 
@@ -405,8 +420,13 @@ def missing_dependency(code: int, out: str, project_dir: Path) -> str:
 
 
 def verify_passed(verify: Optional[Tuple[int, str, str]]) -> bool:
-    """None (no check), exit 0, or could-not-run-here all count as 'not failing'."""
-    return verify is None or verify[0] == 0 or bool(verify[2])
+    """None (no check) or exit 0 pass. Missing external tools pass only if not a sandbox block."""
+    if verify is None or verify[0] == 0:
+        return True
+    reason = (verify[2] or "").lower()
+    if not reason or "sandbox" in reason:
+        return False
+    return True
 
 
 def parse_agent_values(items: Optional[List[str]], flag: str = "--model", what: str = "VALUE") -> Dict[str, str]:
@@ -423,14 +443,24 @@ def parse_agent_values(items: Optional[List[str]], flag: str = "--model", what: 
 
 
 def resolve_add_dirs(dirs: Optional[List[str]]) -> List[str]:
-    """Absolute, existing, de-duplicated directories; ValueError for missing ones or home / '/' (or above)."""
-    home = Path.home().resolve()
+    """Absolute, existing, de-duplicated directories; ValueError for missing/sensitive dirs."""
+    home = Path(os.path.realpath(str(Path.home())))
+    from omnicli import paths as _paths
+    sensitive = {
+        Path("/"), Path("/etc"), Path("/private/etc"), Path("/System"), Path("/usr"),
+        Path("/bin"), Path("/sbin"), Path("/var"), Path("/private/var"),
+        home, _paths.omni_home().resolve(),
+        home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", home / ".docker", home / ".config",
+    }
     out: List[str] = []
     for raw in dirs or []:
-        p = Path(str(raw)).expanduser().resolve()
-        if p == Path(p.anchor) or p == home or p in home.parents:
-            raise ValueError(f"--add-dir {raw}: refusing to give agents your home or root directory ({p}). "
-                             "Point it at a specific folder.")
+        p = Path(os.path.realpath(str(Path(str(raw)).expanduser())))
+        if p == Path(p.anchor) or p in sensitive or p in home.parents:
+            raise ValueError(f"--add-dir {raw}: refusing sensitive system or credential directory ({p}). "
+                             "Point it at a specific project directory.")
+        for cred_dir in (home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", _paths.omni_home().resolve()):
+            if cred_dir in p.parents:
+                raise ValueError(f"--add-dir {raw}: refusing credential subdirectory ({p}).")
         if not p.is_dir():
             raise ValueError(f"--add-dir {raw}: {p} is not an existing directory")
         if str(p) not in out:
@@ -723,7 +753,8 @@ def enforce_completion_gate(data: Dict, tasks: List[Task],
         issues.append("Tasks did not finish successfully: " + ", ".join(unfinished))
     failed = []
     for command, (code, _output, missing) in checks:
-        if code != 0 and not missing and command not in failed:
+        sandbox_blocked = bool(missing) and "sandbox" in str(missing).lower()
+        if code != 0 and (not missing or sandbox_blocked) and command not in failed:
             failed.append(command)
     if failed:
         issues.append("Required verification failed: " + ", ".join(f"`{cmd}`" for cmd in failed))
@@ -1052,12 +1083,12 @@ class Conductor:
     def say(self, msg: str = ""):
         if self.verbose:
             with self.lock:
-                print(msg, flush=True)
+                print(security.sanitize_terminal_text(msg), flush=True)
 
     # ---------------------------------------------------------------- state
     def save_state(self):
         with self.lock:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
+            security.ensure_private_dir(self.state_dir, mode=0o700)
             data = {
                 "version": 1,
                 "goal": self.goal,
@@ -1075,9 +1106,7 @@ class Conductor:
                 "protected_paths": self.protected_paths,
                 "tasks": [asdict(t) for t in self.tasks],
             }
-            tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            tmp.replace(self.state_path)
+            security.atomic_write_json(self.state_path, data, mode=0o600, private_parent=True)
             run_registry.register_run({
                 "dir": str(self.dir),
                 "goal": self.goal,
@@ -1096,7 +1125,11 @@ class Conductor:
     def load_state(self) -> bool:
         if not self.state_path.exists():
             return False
-        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        text, _trunc, _total = security.safe_read_text(self.state_path, root=self.state_dir, reject_symlinks=True)
+        raw_data = json.loads(text)
+        data, warnings = security.validate_loaded_state(raw_data, self.dir)
+        for w in warnings:
+            self.say(f"{BADGE_WARN} state.json: {w}")
         self.goal = data.get("goal") or self.goal
         self.project_name = str(self.cfg.project_name or "").strip() or data.get("project_name", "")
         self.plan_summary = data.get("plan_summary", "")
@@ -1115,8 +1148,16 @@ class Conductor:
         return True
 
     # ---------------------------------------------------------------- git
-    def _git(self, *args: str, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", *args], cwd=str(self.dir), input=stdin, capture_output=True, text=True)
+    def _git(self, *args: str, stdin: Optional[str] = None, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            security.safe_git_argv(*args),
+            cwd=str(cwd or self.dir),
+            env=security.safe_git_env(),
+            input=stdin if stdin is not None else "",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
 
     def setup_git(self):
         if not self.cfg.use_git or not shutil.which("git"):
@@ -1131,15 +1172,17 @@ class Conductor:
             created = True
         self.git = True
         git_dir = Path(self._git("rev-parse", "--absolute-git-dir").stdout.strip() or self.dir / ".git")
-        exclude = git_dir / "info" / "exclude"
-        try:
-            exclude.parent.mkdir(parents=True, exist_ok=True)
-            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            missing = [e for e in GIT_EXCLUDES if e not in current.splitlines()]
-            if missing:
-                exclude.write_text(current.rstrip("\n") + "\n# added by omnicli team\n" + "\n".join(missing) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+        if security.is_within(self.dir, git_dir, allow_root=False, reject_symlinks=False):
+            exclude = git_dir / "info" / "exclude"
+            try:
+                if security.is_within(git_dir, exclude, reject_symlinks=True):
+                    current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+                    missing = [e for e in GIT_EXCLUDES if e not in current.splitlines()]
+                    if missing:
+                        content = current.rstrip("\n") + "\n# added by omnicli team\n" + "\n".join(missing) + "\n"
+                        security.atomic_write_text(exclude, content, mode=0o600, private_parent=False)
+            except Exception:
+                pass
         self._git_ident = []
         if not self._git("config", "user.email").stdout.strip():
             self._git_ident = ["-c", "user.name=OmniCLI", "-c", "user.email=omnicli@localhost"]
@@ -1199,15 +1242,21 @@ class Conductor:
             self.protected_paths = list(dict.fromkeys(self.protected_paths + new_paths))
         return protected_scope_conflicts(self.tasks, new_paths)
 
-    def _dirty_fingerprint(self) -> Dict[str, str]:
-        """{path: content fingerprint} for every uncommitted, non-generated path in the main checkout."""
+    def _dirty_fingerprint(self, root: Optional[Path] = None) -> Dict[str, str]:
+        """{path: content fingerprint} for every uncommitted, non-generated path in root."""
+        base = root or self.dir
         prints: Dict[str, str] = {}
-        for rel in uncommitted_paths(self.dir):
+        for rel in uncommitted_paths(base):
             if is_generated_path(rel):
                 continue
-            path = self.dir / rel
+            path = base / rel
             try:
-                if path.is_file():
+                if path.is_symlink():
+                    try:
+                        prints[rel] = f"<symlink:{os.readlink(str(path))}>"
+                    except OSError:
+                        prints[rel] = "<symlink>"
+                elif path.is_file():
                     st = path.stat()
                     prints[rel] = (hashlib.sha1(path.read_bytes()).hexdigest() if st.st_size <= 4_000_000
                                    else f"{st.st_size}:{st.st_mtime_ns}")
@@ -1217,19 +1266,56 @@ class Conductor:
                 prints[rel] = "<unreadable>"
         return prints
 
-    def _out_of_scope_changes(self, task: "Task", before: Optional[Dict[str, str]]) -> List[str]:
-        """Files changed in the shared checkout while `task` ran that are outside its scope and not owned
-        by another task. Those edits would otherwise skip the lead's review and stay in the project."""
+    def _out_of_scope_changes(
+        self, task: "Task", before: Optional[Dict[str, str]], root: Optional[Path] = None
+    ) -> List[str]:
+        """Files changed while `task` ran outside its scope (checked in both shared and worktree modes)."""
         if before is None:
             return []
-        after = self._dirty_fingerprint()
-        with self.lock:
-            others = [o.owns for o in self.tasks
-                      if o is not task and o.owns and o.status in ("running", "done", "failed")]
+        base = root or self.dir
+        after = self._dirty_fingerprint(base)
+        others: List[List[str]] = []
+        if base == self.dir:
+            with self.lock:
+                others = [o.owns for o in self.tasks if o is not task and o.owns and o.status == "running"]
         return [path for path in sorted(set(before) | set(after))
                 if before.get(path) != after.get(path)
                 and not file_in_scope(path, task.owns)
                 and not any(file_in_scope(path, owns) for owns in others)]
+
+    def _reject_unsafe_symlinks_staged(self, workspace: Path) -> None:
+        raw = self._git("diff", "--cached", "--raw", "-z", cwd=workspace).stdout
+        tokens = [t for t in raw.split("\0") if t]
+        # Format pairs metadata records (`:old_mode new_mode old_sha new_sha status`) with 1 path
+        # token (or 2 path tokens for R*/C* renames/copies: src_path, dst_path).
+        i = 0
+        while i < len(tokens):
+            meta = tokens[i]
+            if not meta.startswith(":"):
+                i += 1
+                continue
+            parts = meta[1:].split()
+            status = parts[4] if len(parts) >= 5 else ""
+            if status.startswith(("R", "C")):
+                if i + 2 >= len(tokens):
+                    break
+                rel_path = tokens[i + 2]
+                i += 3
+            else:
+                if i + 1 >= len(tokens):
+                    break
+                rel_path = tokens[i + 1]
+                i += 2
+            if len(parts) >= 2 and parts[1] == "120000":
+                cand = workspace / rel_path
+                if not security.is_within(workspace, cand, allow_root=False, reject_symlinks=False):
+                    raise RuntimeError(f"refusing symlink escaping workspace: {rel_path}")
+                try:
+                    resolved = Path(os.path.realpath(str(cand)))
+                    ws_real = Path(os.path.realpath(str(workspace)))
+                    resolved.relative_to(ws_real)
+                except ValueError:
+                    raise RuntimeError(f"refusing external symlink '{rel_path}' in workspace changes")
 
     def _changed_files(self, scope: Optional[List[str]]) -> List[str]:
         # Stage only the task's declared paths. `git add -A .` also stages files that
@@ -1246,6 +1332,7 @@ class Conductor:
         else:
             pathspec = ["."]
         self._git("add", "-A", "--", *pathspec)
+        self._reject_unsafe_symlinks_staged(self.dir)
         out = self._git("diff", "--cached", "--name-only", "--relative", "--", ".").stdout
         files = [f for f in out.splitlines() if f.strip()]
         if scope is not None:
@@ -1274,9 +1361,10 @@ class Conductor:
             return self.dir
         if not self.git:
             raise RuntimeError("isolated workspaces require git checkpoints; remove --no-git or disable --worktrees")
+        wt_root = self.state_dir / "worktrees"
         if task.workspace:
             existing = Path(task.workspace)
-            if existing.is_dir() and (existing / ".git").exists():
+            if security.is_within(wt_root, existing, reject_symlinks=True) and existing.is_dir() and (existing / ".git").exists():
                 return existing
         dirty_paths = uncommitted_paths(self.dir)
         if dirty_paths:
@@ -1285,8 +1373,9 @@ class Conductor:
             if unexpected or conflicts:
                 raise RuntimeError("isolated workspace cannot start: project files changed after planning or overlap "
                                    "this task's owned paths")
-        workspace = self.state_dir / "worktrees" / task.id
-        workspace.parent.mkdir(parents=True, exist_ok=True)
+        safe_tid = security.sanitize_id_token(task.id, fallback="task")
+        security.ensure_private_dir(wt_root, mode=0o700)
+        workspace = security.resolve_within(wt_root, safe_tid, reject_symlinks=True)
         with self.git_lock:
             has_head = self._git("rev-parse", "--verify", "-q", "HEAD").returncode == 0
             if not has_head:
@@ -1304,20 +1393,17 @@ class Conductor:
 
     def _collect_workspace_changes(self, workspace: Path, scope: Optional[List[str]]) -> Tuple[List[str], str, str]:
         """Stage a task worktree and return its files, diff, and binary patch against its base."""
-        add = subprocess.run(["git", "add", "-A"], cwd=str(workspace), capture_output=True, text=True)
+        add = self._git("add", "-A", cwd=workspace)
         if add.returncode:
             return [], "", ""
+        self._reject_unsafe_symlinks_staged(workspace)
         pathspec = [":(literal)" + path for path in scope if path] if scope else ["."]
         if not pathspec:
             pathspec = ["."]
-        files = subprocess.run(["git", "diff", "--cached", "--name-only", "--relative", "HEAD", "--"] + pathspec,
-                               cwd=str(workspace), capture_output=True, text=True).stdout.splitlines()
-        stat = subprocess.run(["git", "diff", "--cached", "--stat", "--relative", "HEAD", "--"] + pathspec,
-                              cwd=str(workspace), capture_output=True, text=True).stdout
-        diff = subprocess.run(["git", "diff", "--cached", "--relative", "HEAD", "--"] + pathspec,
-                              cwd=str(workspace), capture_output=True, text=True).stdout
-        patch = subprocess.run(["git", "diff", "--cached", "--binary", "HEAD", "--"] + pathspec,
-                               cwd=str(workspace), capture_output=True, text=True).stdout
+        files = self._git("diff", "--cached", "--name-only", "--relative", "HEAD", "--", *pathspec, cwd=workspace).stdout.splitlines()
+        stat = self._git("diff", "--cached", "--stat", "--relative", "HEAD", "--", *pathspec, cwd=workspace).stdout
+        diff = self._git("diff", "--cached", "--relative", "HEAD", "--", *pathspec, cwd=workspace).stdout
+        patch = self._git("diff", "--cached", "--binary", "HEAD", "--", *pathspec, cwd=workspace).stdout
         if len(diff) > MAX_DIFF_CHARS:
             diff = diff[:MAX_DIFF_CHARS] + f"\n... (diff truncated, {len(diff)} chars total - read the files directly for more)"
         return [f for f in files if f.strip()], f"{stat.strip()}\n\n{diff}".strip(), patch
@@ -1335,6 +1421,11 @@ class Conductor:
 
     def _remove_task_workspace(self, task: Task) -> None:
         if not task.workspace:
+            return
+        wt_root = self.state_dir / "worktrees"
+        if not security.is_within(wt_root, task.workspace, reject_symlinks=True):
+            task.workspace = ""
+            self.save_state()
             return
         with self.git_lock:
             result = self._git("worktree", "remove", "--force", task.workspace)
@@ -1945,7 +2036,7 @@ class Conductor:
         # In the shared checkout only the task's scope is reviewed and checkpointed, so remember what was
         # already changed when the task started (once, so undoing a stray edit on a retry counts as clean):
         # anything else changed outside the scope must not slip past the review.
-        before_dirty = self._dirty_fingerprint() if workspace == self.dir and self.git and t.owns else None
+        before_dirty = self._dirty_fingerprint(workspace) if self.git and t.owns else None
 
         while True:
             if self.stopping:
@@ -2047,7 +2138,7 @@ class Conductor:
                 files, changes = self.collect_changes(scope)
             else:
                 files, changes, _patch = self._collect_workspace_changes(workspace, scope)
-            outside = self._out_of_scope_changes(t, before_dirty)
+            outside = self._out_of_scope_changes(t, before_dirty, root=workspace)
             if outside:
                 changes = (changes + "\n\n" if changes else "") + (
                     "WARNING: the worker ALSO changed these files OUTSIDE this task's scope. They are not in the "
@@ -2266,8 +2357,9 @@ class Conductor:
         if self.down:
             lines += ["", "## Agents that dropped out"] + [f"- {k}: {v}" for k, v in self.down.items()]
         lines += ["", f"Full prompts and agent output: `{self.logs}`", ""]
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.report_path.write_text("\n".join(lines), encoding="utf-8")
+        security.ensure_private_dir(self.state_dir, mode=0o700)
+        report_text = security.redact_secrets("\n".join(lines), redact_paths=False)
+        security.atomic_write_text(self.report_path, report_text, mode=0o600, private_parent=True)
         self._report_written = True
         return self.report_path
 

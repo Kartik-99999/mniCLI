@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from omnicli import security
 from omnicli.commands import review
 
 NAMES = ["visual"]
@@ -39,8 +40,15 @@ def capture_screen(output):
     tool = shutil.which("screencapture")
     if not tool:
         raise RuntimeError("macOS `screencapture` is unavailable; capture a screenshot manually and use `omnicli review --image FILE`")
-    result = subprocess.run([tool, "-x", str(output)], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+    result = subprocess.run(
+        [tool, "-x", str(output)],
+        env=security.filtered_env(allow_fake_env=False),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
     if result.returncode or not Path(output).is_file():
         raise RuntimeError((result.stderr or "screenshot capture failed").strip())
     return Path(output)
@@ -76,24 +84,27 @@ def handler(args):
         return 2
 
     if args.output:
-        output = Path(args.output).expanduser()
-        if not output.is_absolute():
-            output = target / output
+        try:
+            output = security.resolve_within(target, args.output, allow_root=False, reject_symlinks=True)
+        except security.SecurityError as ex:
+            print("Visual review error: invalid --output path ({})".format(ex), file=sys.stderr)
+            return 2
     else:
-        output = target / ".omnicli" / "review" / "screenshots" / "latest.png"
-    output = output.resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+        output = (target / ".omnicli" / "review" / "screenshots" / "latest.png").resolve()
+    security.ensure_private_dir(output.parent, mode=0o700)
     app = None
+    safe_env = security.filtered_env(allow_fake_env=False)
     try:
         if args.start_command:
-            app = subprocess.Popen(args.start_command, shell=True, cwd=str(target), stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            app = subprocess.Popen(args.start_command, shell=True, cwd=str(target), env=safe_env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
             time.sleep(min(args.wait, 10))
         if url:
             opener = shutil.which("open")
             if not opener:
                 raise RuntimeError("macOS `open` is unavailable; open the local URL manually, then rerun without --url")
-            subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            subprocess.Popen([opener, url], env=safe_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
             time.sleep(args.wait)
         capture_screen(output)

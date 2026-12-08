@@ -14,8 +14,10 @@ with --include-logs, each task attempt's output log. No AI CLI is called.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import glob
+import hashlib
 import html
 import json
 import os
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from omnicli import __version__, ledger, paths, runs
+from omnicli import __version__, ledger, paths, runs, security
 from omnicli.ui import BADGE_SUCCESS, BADGE_WARN, c_bold, c_dim
 
 NAMES = ["export"]
@@ -202,13 +204,17 @@ def read_attempt_log(logs_dir: Path, task_id: str, agent: str, n: int, limit: in
             if not cands:
                 return info
             path = cands[0]
-        rp = path.resolve()
-        if root not in rp.parents:          # task ids come from AI output; never read outside logs/
+        if not security.is_within(logs_dir, path, reject_symlinks=True):
             return info
-        text = rp.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text, _trunc, total = security.safe_read_text(
+            path,
+            root=logs_dir,
+            max_bytes=2_000_000,
+            reject_symlinks=True,
+        )
+    except (OSError, security.SecurityError):
         return info
-    total = len(text)
+    text = security.redact_secrets(text, redact_paths=False, redact_emails=False)
     info.update({"file": path.name, "path": str(path), "found": True, "chars": total})
     if total > limit:
         head = limit // 2
@@ -247,8 +253,17 @@ def gather_git(project_dir: Path, task_ids: Optional[List[str]] = None, limit: i
         return info
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", *args], cwd=str(project_dir), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+        return subprocess.run(
+            security.safe_git_argv(*args),
+            cwd=str(project_dir),
+            env=security.safe_git_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
 
     try:
         r = git("rev-parse", "--is-inside-work-tree")
@@ -315,7 +330,7 @@ def gather(project_dir, include_logs: bool = False) -> Dict[str, Any]:
     duration = max(0.0, end - started) if started else 0.0
 
     report_md = state_dir / "REPORT.md"
-    return {
+    data = {
         "export": {"tool": "omnicli export", "version": __version__, "schema": 1,
                    "exported_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                    "include_logs": bool(include_logs)},
@@ -345,14 +360,25 @@ def gather(project_dir, include_logs: bool = False) -> Dict[str, Any]:
         "git": gather_git(d, [t["id"] for t in tasks]),
         "state_version": state.get("version"),
     }
+    return security.redact_structure(data, redact_paths=False, redact_emails=False)
 
 
 # --------------------------------------------------------------------------- markdown
 
+_MD_HTML_RE = re.compile(r"<(?=[A-Za-z/!])")
+_MD_BAD_LINK_RE = re.compile(r"\]\s*\(\s*(?:javascript|vbscript|data)\s*:", re.IGNORECASE)
+_MD_PIPE_BS_RE = re.compile(r"(\\*)\|")
+
+
+def _md_prose(v: Any) -> str:
+    txt = _MD_HTML_RE.sub("&lt;", _s(v))
+    return _MD_BAD_LINK_RE.sub("](#blocked-", txt)
+
+
 def _cell(v: Any) -> str:
-    """One Markdown table cell: single line, pipes escaped."""
-    text = " ".join(_s(v).split())
-    return text.replace("|", "\\|") or "-"
+    """One Markdown table cell: single line, pipes and raw HTML tags escaped."""
+    text = " ".join(_md_prose(v).split())
+    return _MD_PIPE_BS_RE.sub(lambda m: (m.group(1) * 2) + r"\|", text) or "-"
 
 
 def _fence(text: str, lang: str = "") -> str:
@@ -363,7 +389,7 @@ def _fence(text: str, lang: str = "") -> str:
 
 
 def _code_span(text: str) -> str:
-    text = _s(text)
+    text = " ".join(_s(text).splitlines())
     longest = max([len(r) for r in re.findall(r"`+", text)] + [0])
     ticks = "`" * (longest + 1)
     pad = " " if text.startswith("`") or text.endswith("`") else ""
@@ -371,7 +397,7 @@ def _code_span(text: str) -> str:
 
 
 def _quote(text: str) -> List[str]:
-    return [("> " + ln).rstrip() for ln in _s(text).strip().splitlines()] or ["> (none)"]
+    return [("> " + ln).rstrip() for ln in _md_prose(text).strip().splitlines()] or ["> (none)"]
 
 
 def _attempt_label(a: Dict) -> str:
@@ -382,7 +408,7 @@ def _attempt_label(a: Dict) -> str:
 def _outcome_text(data: Dict) -> str:
     head = "COMPLETE" if data["complete"] else "INCOMPLETE"
     extra = ", still running" if data.get("alive") else ""
-    return f"{head} (phase: {data['phase']}{extra}) after {data['round']} round(s)"
+    return f"{head} (phase: {_md_prose(data['phase'])}{extra}) after {_md_prose(data['round'])} round(s)"
 
 
 def _task_stats(data: Dict) -> str:
@@ -403,13 +429,13 @@ def _followup_title(f: Any) -> str:
 def render_md(data: Dict) -> str:
     L: List[str] = []
     final = data["final"]
-    L += [f"# {' '.join(data['project_name'].split())} - OmniCLI team run", ""]
+    L += [f"# {' '.join(_md_prose(data['project_name']).split())} - OmniCLI team run", ""]
     if data["goal"]:
         L += _quote(data["goal"]) + [""]
-    workers = ", ".join(data["workers"]) or "-"
+    workers = ", ".join(_md_prose(w) for w in data["workers"]) or "-"
     L += [
         f"- **Outcome:** {_outcome_text(data)}",
-        f"- **Lead:** {data['lead'] or '-'} · **Workers:** {workers}",
+        f"- **Lead:** {_md_prose(data['lead']) or '-'} · **Workers:** {workers}",
         f"- **Tasks:** {_task_stats(data)}",
         f"- **Duration:** {fmt_duration(data['duration_sec'])} "
         f"(started {_short_time(data['started_at'])}, last update {_short_time(data['updated_at'])})",
@@ -421,9 +447,9 @@ def render_md(data: Dict) -> str:
         L += ["> **Note:** this run is still in progress - the export is a snapshot.", ""]
 
     if data["plan_summary"].strip():
-        L += ["## Approach", "", data["plan_summary"].strip(), ""]
+        L += ["## Approach", "", _md_prose(data["plan_summary"]).strip(), ""]
     if _s(final.get("summary")).strip():
-        L += ["## What was built", "", _s(final.get("summary")).strip(), ""]
+        L += ["## What was built", "", _md_prose(final.get("summary")).strip(), ""]
     if _s(final.get("how_to_run")).strip():
         L += ["## How to run", "", _fence(_s(final.get("how_to_run"))), ""]
 
@@ -447,11 +473,11 @@ def render_md(data: Dict) -> str:
 
     issues = final.get("remaining_issues") or []
     if issues:
-        L += ["## Remaining issues", ""] + [f"- {' '.join(_s(i).split())}" for i in issues] + [""]
+        L += ["## Remaining issues", ""] + [f"- {' '.join(_md_prose(i).split())}" for i in issues] + [""]
     followups = final.get("followup_tasks") or []
     if followups:
         L += ["## Follow-up tasks proposed by the lead", ""]
-        L += [f"- {' '.join(_followup_title(f).split())}" for f in followups] + [""]
+        L += [f"- {' '.join(_md_prose(_followup_title(f)).split())}" for f in followups] + [""]
 
     L += _md_usage(data["usage"])
     L += _md_git(data["git"])
@@ -460,24 +486,24 @@ def render_md(data: Dict) -> str:
 
 
 def _md_task(t: Dict) -> List[str]:
-    L = [f"### {' '.join(_s(t['id']).split())} - {' '.join(_s(t.get('title')).split())}", ""]
-    worker = _s(t.get("agent_used") or t.get("assignee")) or "-"
-    assigned = _s(t.get("assignee"))
+    L = [f"### {' '.join(_md_prose(t['id']).split())} - {' '.join(_md_prose(t.get('title')).split())}", ""]
+    worker = _md_prose(t.get("agent_used") or t.get("assignee")) or "-"
+    assigned = _md_prose(t.get("assignee"))
     worker_txt = worker + (f" (assigned: {assigned})" if assigned and assigned != worker else "")
     commit = _code_span(t["commit"]) if _s(t.get("commit")) else "-"
-    L.append(f"- **Status:** {t['status']} · **Worker:** {worker_txt} · **Round:** {_s(t.get('round')) or '1'} · "
+    L.append(f"- **Status:** {_md_prose(t['status'])} · **Worker:** {worker_txt} · **Round:** {_md_prose(t.get('round')) or '1'} · "
              f"**Tries:** {t['tries']} · **Time:** {fmt_duration(t.get('duration_sec'))} · **Commit:** {commit}")
     deps = _as_list(t.get("depends_on"))
     if deps:
-        L.append(f"- **Depends on:** {', '.join(_s(x) for x in deps)}")
+        L.append(f"- **Depends on:** {', '.join(_md_prose(x) for x in deps)}")
     owns = _as_list(t.get("owns"))
     if owns:
         L.append(f"- **Owns:** {', '.join(_code_span(x) for x in owns)}")
     L.append("")
     if _s(t.get("instructions")).strip():
-        L += ["**Instructions**", "", _s(t.get("instructions")).strip(), ""]
+        L += ["**Instructions**", "", _md_prose(t.get("instructions")).strip(), ""]
     if _s(t.get("acceptance")).strip():
-        L += ["**Acceptance**", "", _s(t.get("acceptance")).strip(), ""]
+        L += ["**Acceptance**", "", _md_prose(t.get("acceptance")).strip(), ""]
     verify = _s(t.get("verify")).strip()
     if not verify:
         L += ["**Verify:** _none_", ""]
@@ -488,23 +514,23 @@ def _md_task(t: Dict) -> List[str]:
     if _s(t.get("summary")).strip():
         L += ["**Result summary**", ""] + _quote(t.get("summary")) + [""]
     if _s(t.get("review_note")).strip():
-        L += [f"**Review note:** {' '.join(_s(t.get('review_note')).split())}", ""]
+        L += [f"**Review note:** {' '.join(_md_prose(t.get('review_note')).split())}", ""]
 
     attempts = t.get("attempts") or []
     if attempts:
         L += ["**Attempts**", ""]
         for i, a in enumerate(attempts, start=1):
-            bits = [f"{i}. **{_s(a.get('agent')) or '?'}** ({_attempt_label(a)}) - {_s(a.get('result')) or 'no result'}"]
+            bits = [f"{i}. **{_md_prose(a.get('agent')) or '?'}** ({_attempt_label(a)}) - {_md_prose(a.get('result')) or 'no result'}"]
             if a.get("exit_code") is not None:
-                bits.append(f"exit {a.get('exit_code')}")
+                bits.append(f"exit {_md_prose(a.get('exit_code'))}")
             if a.get("duration_sec") is not None:
                 bits.append(fmt_duration(a.get("duration_sec")))
             if a.get("files_changed") is not None:
-                bits.append(f"{a.get('files_changed')} file(s) changed")
+                bits.append(f"{_md_prose(a.get('files_changed'))} file(s) changed")
             if a.get("verify_exit") is not None:
-                bits.append(f"verify exit {a.get('verify_exit')}")
+                bits.append(f"verify exit {_md_prose(a.get('verify_exit'))}")
             if a.get("at"):
-                bits.append(_s(a.get("at")))
+                bits.append(_md_prose(a.get("at")))
             L.append(" · ".join(bits))
             if _s(a.get("feedback")).strip():
                 L += ["", "   Feedback:", ""] + ["   " + ln for ln in _quote(a.get("feedback"))]
@@ -514,10 +540,10 @@ def _md_task(t: Dict) -> List[str]:
             if not isinstance(log, dict):
                 continue
             if not log.get("found"):
-                L += [f"_Output log for attempt {i} ({_s(a.get('agent'))}) not found ({log.get('file')})._", ""]
+                L += [f"_Output log for attempt {i} ({_md_prose(a.get('agent'))}) not found ({_md_prose(log.get('file'))})._", ""]
                 continue
             note = f", truncated from {log['chars']:,} chars" if log.get("truncated") else f", {log['chars']:,} chars"
-            L += [f"**Output log - attempt {i} ({_s(a.get('agent'))}{note})**", "", _fence(log.get("text", "")), ""]
+            L += [f"**Output log - attempt {i} ({_md_prose(a.get('agent'))}{note})**", "", _fence(log.get("text", "")), ""]
     return L
 
 
@@ -534,7 +560,7 @@ def _md_usage(u: Dict) -> List[str]:
     tot = u["totals"]
     L.append(f"| **Total** | **{tot['calls']}** | {tot['ok']} | {tot['failed']} | {fmt_duration(tot['seconds'])} | "
              f"~{tot['est_tokens_in']:,} | ~{tot['est_tokens_out']:,} |")
-    kinds = ", ".join(f"{k or 'other'} {g['calls']}" for k, g in sorted(u["by_kind"].items()))
+    kinds = ", ".join(f"{_md_prose(k or 'other')} {g['calls']}" for k, g in sorted(u["by_kind"].items()))
     L += ["", f"Calls by kind: {kinds}.", "", f"_{TOKEN_NOTE}_", ""]
     return L
 
@@ -714,8 +740,10 @@ def render_html(data: Dict) -> str:
     a('<meta charset="utf-8">')
     a('<meta name="viewport" content="width=device-width, initial-scale=1">')
     a('<meta name="color-scheme" content="light dark">')
-    # Self-contained by design: nothing may load from anywhere, and no script may run.
-    a("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">")
+    # Self-contained by design: nothing may load from anywhere, no script runs, style hash pinned.
+    css_hash = base64.b64encode(hashlib.sha256(CSS.encode("utf-8")).digest()).decode("ascii")
+    a(f"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; "
+      f"object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{css_hash}'\">")
     a(f'<meta name="generator" content="omnicli export v{_e(data["export"]["version"])}">')
     a(f"<title>{_e(title)}</title>")
     a(f"<style>{CSS}</style>")
@@ -813,7 +841,7 @@ def render_html(data: Dict) -> str:
           f"<td class=\"num\">{tot['failed']}</td><td class=\"num\">{_e(fmt_duration(tot['seconds']))}</td>"
           f"<td class=\"num\">~{tot['est_tokens_in']:,}</td><td class=\"num\">~{tot['est_tokens_out']:,}</td>"
           f"</tr></tfoot></table></div>")
-        kinds = ", ".join(f"{k or 'other'} {g['calls']}" for k, g in sorted(u["by_kind"].items()))
+        kinds = ", ".join(f"{_md_prose(k or 'other')} {g['calls']}" for k, g in sorted(u["by_kind"].items()))
         a(f'<p class="muted small">Calls by kind: {_e(kinds)}. {_e(TOKEN_NOTE)}</p>')
     else:
         a('<p class="muted">No AI calls for this run were found in the usage ledger.</p>')
@@ -981,9 +1009,8 @@ def handler(args) -> int:
         return 0
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-    except OSError as ex:
+        security.atomic_write_text(path, text, mode=0o600, private_parent=False)
+    except (OSError, security.SecurityError) as ex:
         _err(f"{BADGE_WARN} Could not write {path}: {ex}\n  Try another location:  omnicli export -o <file>")
         return 1
     label = {"md": "Markdown", "json": "JSON", "html": "HTML report"}[fmt]

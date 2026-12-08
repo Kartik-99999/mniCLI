@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from omnicli import paths
+from omnicli import paths, security
 from omnicli.context import ExecutionContext
 from omnicli.models import Pipeline, PipelineResult, Step, StepResult
 from omnicli.scanner import CliScanner
@@ -104,54 +104,88 @@ class ExecutionEngine:
             context.register_step_result(res)
             return res
 
-        # 2. Resolve working directory
-        cwd = Path(step.cwd).resolve() if step.cwd else context.working_dir
+        # 2. Resolve working directory cleanly
+        if step.cwd:
+            if "\x00" in str(step.cwd):
+                raise security.SecurityError("null byte in step cwd")
+            cwd = Path(step.cwd).expanduser().resolve()
+        else:
+            cwd = context.working_dir
         cwd.mkdir(parents=True, exist_ok=True)
 
-        # 3. Resolve command template
-        cmd_str = context.render_template(step.command)
+        # 3. Choose active command template without re-evaluating interpolated output
+        cmd_preview = context.render_template(step.command)
+        raw_tpl = step.command
+        active_cmd = cmd_preview
+        used_fallback = False
 
         # 4. CLI check & fallback substitution
-        cli_name = step.cli or (shlex.split(cmd_str)[0] if cmd_str else "")
-        active_cmd = cmd_str
+        cli_name = step.cli or (shlex.split(cmd_preview)[0] if cmd_preview else "")
 
         if cli_name and not self.scanner.is_available(cli_name):
             alt = self.scanner.find_alternative(cli_name)
             if alt and step.fallback_command:
-                active_cmd = context.render_template(step.fallback_command)
+                raw_tpl = step.fallback_command
+                active_cmd = context.render_template(raw_tpl)
+                used_fallback = True
                 cli_name = alt
             elif alt:
-                # Replace binary name
-                parts = active_cmd.split(None, 1)
-                active_cmd = f"{alt} {parts[1]}" if len(parts) > 1 else alt
+                parts = raw_tpl.split(None, 1)
+                raw_tpl = f"{alt} {parts[1]}" if len(parts) > 1 else alt
+                active_cmd = context.render_template(raw_tpl)
                 cli_name = alt
             elif step.fallback_command:
-                active_cmd = context.render_template(step.fallback_command)
+                raw_tpl = step.fallback_command
+                active_cmd = context.render_template(raw_tpl)
+                used_fallback = True
 
         if self.verbose:
-            print_step_header(index, total, step.id, cli_name, step.description or step.name)
-            print_step_command(active_cmd)
+            with self._print_lock:
+                print_step_header(index, total, step.id, cli_name, step.description or step.name)
+                print_step_command(security.sanitize_terminal_text(active_cmd))
 
         if self.on_step_start:
             self.on_step_start(step, index, total)
 
-        # 5. Environment
-        step_env = os.environ.copy()
+        # 5. Filtered environment
+        step_env = security.filtered_env(allow_fake_env=True)
         if step.env:
             for k, v in step.env.items():
-                step_env[k] = context.render_template(str(v))
+                key = str(k)
+                if security.is_dangerous_env_var(key) or key.upper().startswith("OMNICLI_") or "\x00" in key or "=" in key:
+                    continue
+                val = context.render_template(str(v))
+                if key.lower() in security._PROXY_ENV_NAMES:
+                    val = security._strip_proxy_credentials(val)
+                elif key.upper() == "PATH":
+                    val = security._sanitize_path_env(val)
+                    if not val:
+                        continue
+                step_env[key] = val
 
-        # 6. Execute process
+        # 6. Execute process safely (shell=False when simple argv; env-bound vars when /bin/sh needed)
         start_time = time.time()
         stdout_lines: List[str] = []
         stderr_lines: List[str] = []
 
+        run_argv = context.render_argv(raw_tpl)
+        exec_env = dict(step_env)
+        if run_argv is not None:
+            popen_target = run_argv
+            use_shell = False
+        else:
+            sh_cmd, tpl_env = context.render_shell_with_env(raw_tpl)
+            exec_env.update(tpl_env)
+            popen_target = ["/bin/sh", "-c", sh_cmd]
+            use_shell = False
+
         try:
             process = subprocess.Popen(
-                active_cmd,
-                shell=True,
+                popen_target,
+                shell=use_shell,
                 cwd=str(cwd),
-                env=step_env,
+                env=exec_env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -164,7 +198,7 @@ class ExecutionEngine:
                     stdout_lines.append(line)
                     if self.verbose:
                         with self._print_lock:
-                            print_step_output_line(cli_name, line)
+                            print_step_output_line(cli_name, security.sanitize_terminal_text(line))
 
             # Wait for completion
             _, err_out = process.communicate(timeout=step.timeout_sec)
@@ -174,31 +208,34 @@ class ExecutionEngine:
                     with self._print_lock:
                         for err_line in err_out.strip().split("\n"):
                             if err_line:
-                                print_step_output_line(cli_name, f"{c_red(err_line)}")
+                                print_step_output_line(
+                                    cli_name, f"{c_red(security.sanitize_terminal_text(err_line))}"
+                                )
 
             duration = time.time() - start_time
             exit_code = process.returncode
             success = (exit_code == 0)
 
             # Check if fallback needed on failure
-            if not success and step.fallback_command and active_cmd != step.fallback_command:
+            if not success and not used_fallback and step.fallback_command:
                 if self.verbose:
-                    print(f"  {BADGE_WARN} Step failed with exit code {exit_code}. Attempting fallback...")
-                fb_cmd = context.render_template(step.fallback_command)
-                return self._run_command_fallback(step, fb_cmd, cwd, step_env, cli_name, context, start_time)
+                    with self._print_lock:
+                        print(f"  {BADGE_WARN} Step failed with exit code {exit_code}. Attempting fallback...")
+                return self._run_command_fallback(step, step.fallback_command, cwd, step_env, cli_name, context, start_time)
 
             badge = BADGE_SUCCESS if success else BADGE_FAILED
             status_msg = f"completed in {duration:.2f}s" if success else f"failed with exit code {exit_code} ({duration:.2f}s)"
             if self.verbose:
-                print(f"  {badge} {status_msg}")
+                with self._print_lock:
+                    print(f"  {badge} {status_msg}")
 
             # Save step output to file for inter-CLI file references
             out_file_path = None
             try:
-                runs_dir = paths.omni_home() / "runs"
-                runs_dir.mkdir(parents=True, exist_ok=True)
-                step_file = runs_dir / f"{step.id}.stdout"
-                step_file.write_text("".join(stdout_lines), encoding="utf-8")
+                safe_sid = security.validate_safe_id(step.id, "step.id")
+                runs_dir = security.ensure_private_dir(paths.omni_home() / "runs", mode=0o700)
+                step_file = security.resolve_within(runs_dir, f"{safe_sid}.stdout", reject_symlinks=True)
+                security.atomic_write_text(step_file, "".join(stdout_lines), mode=0o600, private_parent=True)
                 out_file_path = str(step_file)
             except Exception:
                 pass
@@ -258,23 +295,35 @@ class ExecutionEngine:
     def _run_command_fallback(
         self,
         step: Step,
-        cmd: str,
+        raw_cmd_tpl: str,
         cwd: Path,
         env: Dict[str, str],
         cli_name: str,
         context: ExecutionContext,
         start_time: float,
     ) -> StepResult:
-        """Executes a fallback command."""
+        """Executes a fallback command cleanly without shell injection."""
+        cmd_preview = context.render_template(raw_cmd_tpl)
         if self.verbose:
-            print_step_command(cmd)
+            with self._print_lock:
+                print_step_command(security.sanitize_terminal_text(cmd_preview))
+
+        run_argv = context.render_argv(raw_cmd_tpl)
+        exec_env = dict(env)
+        if run_argv is not None:
+            run_target = run_argv
+        else:
+            sh_cmd, tpl_env = context.render_shell_with_env(raw_cmd_tpl)
+            exec_env.update(tpl_env)
+            run_target = ["/bin/sh", "-c", sh_cmd]
 
         try:
             res = subprocess.run(
-                cmd,
-                shell=True,
+                run_target,
+                shell=False,
                 cwd=str(cwd),
-                env=env,
+                env=exec_env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -284,7 +333,8 @@ class ExecutionEngine:
             success = (res.returncode == 0)
             if self.verbose:
                 badge = BADGE_SUCCESS if success else BADGE_FAILED
-                print(f"  {badge} Fallback completed in {duration:.2f}s (code {res.returncode})")
+                with self._print_lock:
+                    print(f"  {badge} Fallback completed in {duration:.2f}s (code {res.returncode})")
 
             result = StepResult(
                 step_id=step.id,
@@ -294,7 +344,7 @@ class ExecutionEngine:
                 duration_sec=duration,
                 success=success,
                 skipped=False,
-                command_executed=cmd,
+                command_executed=cmd_preview,
             )
         except Exception as ex:
             duration = time.time() - start_time
@@ -307,10 +357,12 @@ class ExecutionEngine:
                 success=False,
                 skipped=False,
                 error_message=f"Fallback failed: {ex}",
-                command_executed=cmd,
+                command_executed=cmd_preview,
             )
 
         context.register_step_result(result)
+        if self.on_step_finish:
+            self.on_step_finish(result)
         return result
 
     def _build_execution_layers(self, steps: List[Step]) -> List[List[Step]]:

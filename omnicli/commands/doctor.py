@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from omnicli import security
+
 import omnicli
 from omnicli import agents as ag
 from omnicli import paths, runs, settings
@@ -99,8 +101,9 @@ def _capture(cmd: List[str], timeout: float, env: Optional[Dict[str, str]] = Non
     """Run a command with no stdin; return (exit_code, stdout, stderr). exit_code is None on
     timeout (the whole process group is killed, so CLIs that spawn helpers can't hang us)."""
     try:
+        eff_env = env if env is not None else security.filtered_env(allow_fake_env=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, env=env, start_new_session=True)
+                                text=True, env=eff_env, start_new_session=True)
     except Exception as ex:
         return 126, "", str(ex)
     try:

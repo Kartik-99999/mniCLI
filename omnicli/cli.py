@@ -309,17 +309,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                           + (" " + " ".join(args_list[1:]) if args_list[1:] else ""))
                     return 2
             scanner = CliScanner()
-            full_cmd = " ".join(args_list)
-            if "->" in full_cmd:
+            if "->" in " ".join(args_list):
                 return handle_chain(argparse.Namespace(commands=args_list), scanner)
             else:
+                import shlex
+                from omnicli import security as _sec
+
+                full_cmd = " ".join(shlex.quote(a) for a in args_list)
+                step_id = f"run_{_sec.sanitize_id_token(first_token, fallback='cmd')}"
                 engine = ExecutionEngine(scanner=scanner)
                 pipe = Pipeline(
                     name="direct-run",
-                    description=f"Direct execution of '{full_cmd}'",
+                    description=f"Direct execution of '{first_token}'",
                     steps=[
                         Step(
-                            id=f"run_{first_token}",
+                            id=step_id,
                             name=f"Run {first_token}",
                             cli=first_token,
                             command=full_cmd,
@@ -328,7 +332,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ],
                 )
                 res = engine.run(pipe)
-                return 0 if res.success else (res.step_results.get(f"run_{first_token}").exit_code if res.step_results else 1)
+                return 0 if res.success else (res.step_results.get(step_id).exit_code if res.step_results else 1)
 
     parser = argparse.ArgumentParser(
         prog="omnicli",

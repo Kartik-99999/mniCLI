@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from omnicli import paths
+from omnicli import security
 from omnicli.models import Pipeline, Step
 
 USER_RECIPES_DIR = paths.omni_home() / "recipes"
@@ -220,11 +221,16 @@ class RecipeManager:
         if name in BUILTIN_RECIPES:
             return Pipeline.from_dict(BUILTIN_RECIPES[name])
 
-        # Check user dir
-        custom_file = self.user_dir / f"{name}.json"
+        # Check user dir (strict containment, reject traversal/symlinks)
+        try:
+            safe_name = security.validate_safe_id(name, "recipe name")
+            custom_file = security.resolve_within(self.user_dir, f"{safe_name}.json", reject_symlinks=True)
+        except security.SecurityError:
+            return None
         if custom_file.exists():
             try:
-                data = json.loads(custom_file.read_text(encoding="utf-8"))
+                text, _trunc, _total = security.safe_read_text(custom_file, root=self.user_dir, reject_symlinks=True)
+                data = json.loads(text)
                 return Pipeline.from_dict(data)
             except Exception:
                 return None
@@ -232,6 +238,7 @@ class RecipeManager:
         return None
 
     def save_recipe(self, pipeline: Pipeline) -> Path:
-        target = self.user_dir / f"{pipeline.name}.json"
-        target.write_text(json.dumps(pipeline.to_dict(), indent=2), encoding="utf-8")
+        safe_name = security.validate_safe_id(pipeline.name, "recipe name")
+        target = security.resolve_within(self.user_dir, f"{safe_name}.json", reject_symlinks=True)
+        security.atomic_write_json(target, pipeline.to_dict(), mode=0o600, private_parent=True)
         return target

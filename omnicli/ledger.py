@@ -29,6 +29,7 @@ import threading
 import time
 from typing import Dict, Iterable, List, Optional
 
+from omnicli import security
 from omnicli.paths import ledger_path, quota_resets_path, skill_outcomes_path, team_memory_path
 
 _lock = threading.Lock()
@@ -39,14 +40,9 @@ SKILL_CATEGORIES = ("frontend", "backend", "tests", "docs", "devops", "design", 
 def record(entry: Dict) -> None:
     """Append one entry. Never raises - usage tracking must not break a run."""
     try:
-        entry = dict(entry)
-        entry.setdefault("ts", time.time())
-        path = ledger_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(entry, ensure_ascii=False)
-        with _lock:
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+        item = dict(entry)
+        item.setdefault("ts", time.time())
+        security.append_jsonl_locked(ledger_path(), item, mode=0o600, private_parent=True)
     except Exception:
         pass
 
@@ -114,11 +110,7 @@ def summarize(entries: Iterable[Dict], key: str = "agent") -> Dict[str, Dict]:
 def record_task_outcome(entry: Dict) -> None:
     """Append a compact task result; never persist prompts, diffs, or source content here."""
     try:
-        path = skill_outcomes_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock:
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(dict(entry), ensure_ascii=False) + "\n")
+        security.append_jsonl_locked(skill_outcomes_path(), dict(entry), mode=0o600, private_parent=True)
     except Exception:
         pass
 
@@ -180,11 +172,11 @@ def skill_recommendations(min_tasks: int = 3) -> Dict[str, Dict]:
 
 
 def record_quota_reset(agent: str, reset_at: float, reason: str = "") -> None:
-    """Remember the most recent plan-cap reset notice for one agent."""
+    """Remember the most recent plan-cap reset notice for one agent (with secrets redacted)."""
     try:
         path = quota_resets_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock:
+        security.ensure_private_dir(path.parent, mode=0o700)
+        with security.file_lock(path):
             try:
                 current = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
@@ -193,11 +185,13 @@ def record_quota_reset(agent: str, reset_at: float, reason: str = "") -> None:
                 current = {}
             old = current.get(agent) or {}
             if float(reset_at) >= float(old.get("reset_at", 0) or 0):
-                current[agent] = {"reset_at": float(reset_at), "reason": str(reason or "")[:240],
-                                  "observed_at": time.time()}
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                tmp.replace(path)
+                clean_reason = security.redact_secrets(str(reason or ""), redact_paths=True)[:240]
+                current[agent] = {
+                    "reset_at": float(reset_at),
+                    "reason": clean_reason,
+                    "observed_at": time.time(),
+                }
+                security.atomic_write_json(path, current, mode=0o600, sort_keys=True, private_parent=True)
     except Exception:
         pass
 
@@ -208,21 +202,21 @@ def active_quota_resets(now: Optional[float] = None) -> Dict[str, Dict]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
     current = time.time() if now is None else float(now)
     return {agent: item for agent, item in data.items()
             if isinstance(item, dict) and float(item.get("reset_at", 0) or 0) > current}
 
 
-_PATH_RE = re.compile(r"(?:~|/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root))(?:/[^\s'\"`),;]*)+")
-_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
-_TOKENISH_RE = re.compile(r"\b[A-Za-z0-9_\-]{32,}\b")
-
-
 def sanitize_lesson(text: str) -> str:
-    """Lessons are reused in later prompts: strip file paths, emails and key-like strings."""
-    text = _PATH_RE.sub("<path>", str(text or ""))
-    text = _EMAIL_RE.sub("<email>", text)
-    return _TOKENISH_RE.sub("<redacted>", text)
+    """Lessons are reused in later prompts: strip file paths, emails, credentials and tokens."""
+    return security.redact_secrets(
+        str(text or ""),
+        redact_paths=True,
+        redact_emails=True,
+        redact_high_entropy=True,
+    )
 
 
 def _project_key(project) -> str:
@@ -242,13 +236,12 @@ def record_team_lesson(lesson: str, category: str = "other", source: str = "", p
             "lesson": text, "source": str(source or "")[:80], "project": proj}
     try:
         path = team_memory_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock:
-            known = {(row.get("project", ""), row["lesson"].lower()) for row in read_team_memory()}
+        security.ensure_private_dir(path.parent, mode=0o700)
+        with security.file_lock(path):
+            known = {(row.get("project", ""), str(row.get("lesson", "")).lower()) for row in read_team_memory()}
             if (proj, text.lower()) in known:
                 return
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            security.append_jsonl_locked(path, item, mode=0o600, private_parent=True)
     except Exception:
         pass
 

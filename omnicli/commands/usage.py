@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from omnicli import ledger, runs
+from omnicli import ledger, runs, security
 from omnicli.ui import BADGE_INFO, BADGE_WARN, c_bold, c_cyan, c_dim, c_yellow, print_panel, print_table
 
 NAMES = ["usage"]
@@ -254,9 +254,11 @@ def build_report(entries: List[Dict], by: str) -> Tuple[Dict[str, Dict], Dict]:
 # --------------------------------------------------------------------------- native reports
 
 def _native_env() -> Dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV}
-    env.setdefault("NO_COLOR", "1")
-    return env
+    return security.filtered_env(
+        extra_prefixes=("MUSE_",),
+        strip=_STRIP_ENV,
+        allow_fake_env=True,
+    )
 
 
 def collect_native(as_json: bool = False) -> Dict[str, Dict]:

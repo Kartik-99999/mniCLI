@@ -3,7 +3,7 @@
 import json
 import re
 
-from omnicli import settings
+from omnicli import security, settings
 from omnicli.paths import profiles_path
 
 PROFILE_KEYS = tuple(settings.SCHEMA)
@@ -36,10 +36,7 @@ def load_all():
 
 def _save_all(data):
     path = profiles_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    security.atomic_write_json(path, data, mode=0o600, sort_keys=True, private_parent=True)
 
 
 def save(name):

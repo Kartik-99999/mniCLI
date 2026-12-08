@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from omnicli import paths, runs, settings
+from omnicli import paths, runs, security, settings
 from omnicli.ui import (
     BADGE_FAILED,
     BADGE_INFO,
@@ -721,14 +721,17 @@ class ChatSession:
         hits = find_image_paths(line)
         if not hits:
             return line, []
-        store = paths.omni_home() / "chat" / "attachments"
-        store.mkdir(parents=True, exist_ok=True)
+        store = security.ensure_private_dir(paths.omni_home() / "chat" / "attachments", mode=0o700)
         parts, stored, last = [], [], 0
         for start, end, src in hits:
             n = len(self.attachments) + 1
             dest = store / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{n}{Path(src).suffix.lower()}"
             try:
                 shutil.copy2(src, dest)
+                try:
+                    os.chmod(str(dest), 0o600)
+                except OSError:
+                    pass
             except OSError:
                 dest = Path(src)
             self.attachments[n] = str(dest)
@@ -782,8 +785,15 @@ class ChatSession:
             self.out(f"{BADGE_WARN} Tell me what to build, e.g. /build a todo app with FastAPI and tests")
             return 1
         target = self.resolve_build_dir(dir_hint or ("" if self.project is not None else _slug(goal)))
-        if target in (Path.home().resolve(), Path("/").resolve()):
-            self.out(f"{BADGE_FAILED} I won't build directly in {target}. Pick a folder with /new <dir>.")
+        home = Path(os.path.realpath(str(Path.home())))
+        real_target = Path(os.path.realpath(str(target)))
+        blocked_targets = {
+            home, Path("/"), Path("/etc"), Path("/private/etc"), Path("/System"), Path("/usr"),
+            Path("/bin"), Path("/sbin"), Path("/var"), Path("/private/var"),
+            paths.omni_home().resolve(), home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube",
+        }
+        if real_target in blocked_targets or any(c in real_target.parents for c in (home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", paths.omni_home().resolve())):
+            self.out(f"{BADGE_FAILED} I won't build directly in sensitive folder {target}. Pick a project folder with /new <dir>.")
             return 1
         state = runs.load_state(target)
         resume = False
@@ -793,13 +803,13 @@ class ChatSession:
                 self.out(f"{BADGE_WARN} A team is already working in {target}. Watch it with /status.")
                 return 1
             if phase in ("planned", "stopped", "incomplete", "failed", "running", "planning"):
-                self.out(f"{BADGE_INFO} {target.name} has an unfinished run: {c_bold(str(state.get('goal', ''))[:100])}")
-                if self._ask("Continue that run instead of starting a new one?"):
+                self.out(f"{BADGE_INFO} {target.name} has an unfinished run: {c_bold(security.sanitize_terminal_text(str(state.get('goal', ''))[:100]))}")
+                if self._ask("Continue that run instead of starting a new one?", default_yes=False):
                     resume = True
         self.out("")
-        self.out(f"  {c_bold('Goal:')}   {goal if not resume else state.get('goal', '')}")
+        self.out(f"  {c_bold('Goal:')}   {security.sanitize_terminal_text(goal if not resume else state.get('goal', ''))}")
         self.out(f"  {c_bold('Folder:')} {target}")
-        if not self._ask("Start the team?"):
+        if not self._ask("Start the team?", default_yes=False):
             self.out(c_dim("Okay, not started."))
             return 0
         if state and not resume:
@@ -894,8 +904,9 @@ class ChatSession:
             self.out(c_dim("No answer this time - try again, or use a /command."))
             return True
         if reply:
-            self.out(f"{c_magenta(c_bold(self.last_answerer or self.lead or 'omnicli'))} › {reply}")
-            self.history.append(("assistant", reply[:TURN_CHARS]))
+            safe_reply = security.sanitize_terminal_text(reply, allow_newlines=True)
+            self.out(f"{c_magenta(c_bold(self.last_answerer or self.lead or 'omnicli'))} › {safe_reply}")
+            self.history.append(("assistant", safe_reply[:TURN_CHARS]))
         if action:
             self.do_action(action, user_request=line)
         return True
@@ -1183,8 +1194,13 @@ def _enable_history() -> None:
     try:
         import atexit
         import readline
-        hist = paths.omni_home() / "chat_history"
-        hist.parent.mkdir(parents=True, exist_ok=True)
+        home = security.ensure_private_dir(paths.omni_home(), mode=0o700)
+        hist = home / "chat_history"
+        if hist.exists() and not os.path.islink(str(hist)):
+            try:
+                os.chmod(str(hist), 0o600)
+            except OSError:
+                pass
         try:
             readline.read_history_file(str(hist))
         except Exception:
@@ -1203,7 +1219,10 @@ def _enable_history() -> None:
 
 def _save_history(readline, hist: Path) -> None:
     try:
+        if os.path.islink(str(hist)):
+            return
         readline.write_history_file(str(hist))
+        os.chmod(str(hist), 0o600)
     except Exception:
         pass
 

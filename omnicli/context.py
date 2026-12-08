@@ -5,54 +5,152 @@ Passes data, stdout, exit codes, and environment variables across ordered CLI st
 
 import json
 import os
-import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+import re
+import shlex
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
+from omnicli import security
 from omnicli.models import StepResult
+
+_TPL_RE = re.compile(r"\{prev\}|\{\{\s*([a-zA-Z0-9_.\-\[\]]+)\s*\}\}")
+_SHELL_BUILTINS = frozenset({
+    "exit", "cd", "export", "unset", "eval", "source", ".", "exec",
+    "set", "trap", "shift", "return", "alias", "unalias", "read",
+})
 
 
 class ExecutionContext:
-    """Stores variables, step results, and evaluates dynamic template substitutions."""
+    """Thread-safe variable, step result, and single-pass template engine."""
 
     def __init__(self, working_dir: Optional[str] = None, variables: Optional[Dict[str, Any]] = None):
         self.working_dir = Path(working_dir or os.getcwd()).resolve()
         self.variables: Dict[str, Any] = dict(variables or {})
         self.step_results: Dict[str, StepResult] = {}
         self.last_step_id: Optional[str] = None
+        self._lock = threading.RLock()
 
     def register_step_result(self, result: StepResult):
-        self.step_results[result.step_id] = result
-        self.last_step_id = result.step_id
+        with self._lock:
+            self.step_results[result.step_id] = result
+            self.last_step_id = result.step_id
 
     def set_var(self, key: str, value: Any):
-        self.variables[key] = value
+        with self._lock:
+            self.variables[key] = value
 
     def get_var(self, key: str, default: Any = None) -> Any:
-        return self.variables.get(key, default)
+        with self._lock:
+            return self.variables.get(key, default)
 
-    def render_template(self, text: str) -> str:
-        """Interpolates {{...}} placeholders in text with live context values."""
+    def render_template(self, text: str, *, prev_step_id: Optional[str] = None) -> str:
+        """Single-pass interpolation of {prev} and {{...}} placeholders (no env cascading)."""
         if not text:
             return ""
+        with self._lock:
+            eff_prev = prev_step_id if prev_step_id is not None else self.last_step_id
+            prev_out = ""
+            if eff_prev and eff_prev in self.step_results:
+                prev_out = self.step_results[eff_prev].stdout.strip()
 
-        # Special shorthand: {prev} or {{prev}} -> last step stdout trimmed
-        if self.last_step_id and self.last_step_id in self.step_results:
-            last_out = self.step_results[self.last_step_id].stdout.strip()
-            text = text.replace("{prev}", last_out).replace("{{prev}}", last_out)
+            def replace_match(match: re.Match) -> str:
+                raw = match.group(0)
+                if raw == "{prev}":
+                    return prev_out
+                expr = match.group(1).strip()
+                if expr == "prev":
+                    return prev_out
+                val = self._resolve_expression(expr)
+                return str(val) if val is not None else raw
 
-        # Pattern for {{ expression }}
-        pattern = re.compile(r"\{\{\s*([a-zA-Z0-9_\.\-\[\]]+)\s*\}\}")
+            return _TPL_RE.sub(replace_match, text)
 
-        def replace_match(match):
-            expr = match.group(1).strip()
-            val = self._resolve_expression(expr)
-            return str(val) if val is not None else match.group(0)
+    def render_argv(self, text: str, *, prev_step_id: Optional[str] = None) -> Optional[List[str]]:
+        """Split a single non-shell command into argv tokens and render placeholders without a shell."""
+        if not text or "\n" in text or "\r" in text or "\x00" in text:
+            return None
+        placeholders: Dict[str, str] = {}
 
-        rendered = pattern.sub(replace_match, text)
+        def _mask(match: re.Match) -> str:
+            token = f"__OMNICLI_PH_{len(placeholders)}__"
+            placeholders[token] = match.group(0)
+            return token
 
-        # Also support $VAR / ${VAR} from env if not already matched
-        return os.path.expandvars(rendered)
+        masked = _TPL_RE.sub(_mask, text)
+        if any(ch in masked for ch in ("`", "$", ";", "|", "&", ">", "<", "(", ")", "{", "}")):
+            return None
+        try:
+            tokens = shlex.split(masked, posix=True)
+        except ValueError:
+            return None
+        if not tokens or tokens[0] in _SHELL_BUILTINS or "=" in tokens[0]:
+            return None
+        out: List[str] = []
+        for tok in tokens:
+            restored = tok
+            for k, v in placeholders.items():
+                if k in restored:
+                    restored = restored.replace(k, v)
+            out.append(self.render_template(restored, prev_step_id=prev_step_id))
+        return out
+
+    def render_shell_with_env(
+        self, text: str, *, prev_step_id: Optional[str] = None
+    ) -> Tuple[str, Dict[str, str]]:
+        """Bind placeholders into env vars so /bin/sh never parses substituted data as syntax."""
+        if not text:
+            return "", {}
+        extra_env: Dict[str, str] = {}
+        out_parts: List[str] = []
+        quote = ""
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if quote == "":
+                if ch == "\\" and i + 1 < n:
+                    out_parts.append(text[i : i + 2])
+                    i += 2
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    out_parts.append(ch)
+                    i += 1
+                    continue
+            elif quote == "'" and ch == "'":
+                quote = ""
+                out_parts.append(ch)
+                i += 1
+                continue
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    out_parts.append(text[i : i + 2])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+                    out_parts.append(ch)
+                    i += 1
+                    continue
+
+            m = _TPL_RE.match(text, i)
+            if m:
+                rendered_val = self.render_template(m.group(0), prev_step_id=prev_step_id)
+                var_name = f"_OMNICLI_TPL_{len(extra_env)}"
+                extra_env[var_name] = rendered_val
+                if quote == "'":
+                    out_parts.append(f"'\"${{{var_name}}}\"'")
+                elif quote == '"':
+                    out_parts.append(f"${{{var_name}}}")
+                else:
+                    out_parts.append(f'"${{{var_name}}}"')
+                i = m.end()
+                continue
+
+            out_parts.append(ch)
+            i += 1
+        return "".join(out_parts), extra_env
 
     def _resolve_expression(self, expr: str) -> Optional[Any]:
         # 1. Project variables
@@ -61,10 +159,10 @@ class ExecutionContext:
         if expr == "project.name":
             return self.variables.get("project_name", self.working_dir.name)
 
-        # 2. Environment variables: env.VAR_NAME
+        # 2. Environment variables: env.VAR_NAME (allowlisted safe subset only)
         if expr.startswith("env."):
             env_key = expr[4:]
-            return os.environ.get(env_key, "")
+            return security.filtered_env(allow_fake_env=False).get(env_key, "")
 
         # 3. Direct variables: var.NAME or just NAME
         if expr.startswith("var."):
@@ -123,7 +221,7 @@ class ExecutionContext:
         return current
 
     def evaluate_condition(self, condition: Optional[str]) -> bool:
-        """Evaluates simple conditions for steps."""
+        """Evaluates simple conditions for steps (fail closed on unknown/escaping checks)."""
         if not condition:
             return True
 
@@ -135,24 +233,30 @@ class ExecutionContext:
             is_negated = True
             cond = cond[4:].strip()
 
-        result = True
-
         # file_exists('path')
-        m_file = re.match(r"file_exists\(['\"](.*)['\"]\)", cond)
+        m_file = re.fullmatch(r"file_exists\(['\"]([^'\"]+)['\"]\)", cond)
         if m_file:
-            path = self.working_dir / m_file.group(1)
-            result = path.is_file()
+            rel = m_file.group(1)
+            result = False
+            if security.is_within(self.working_dir, rel, allow_root=False, reject_symlinks=True):
+                result = security.resolve_within(self.working_dir, rel, reject_symlinks=True).is_file()
+            return (not result) if is_negated else result
 
         # dir_exists('path')
-        m_dir = re.match(r"dir_exists\(['\"](.*)['\"]\)", cond)
+        m_dir = re.fullmatch(r"dir_exists\(['\"]([^'\"]+)['\"]\)", cond)
         if m_dir:
-            path = self.working_dir / m_dir.group(1)
-            result = path.is_dir()
+            rel = m_dir.group(1)
+            result = False
+            if security.is_within(self.working_dir, rel, allow_root=True, reject_symlinks=True):
+                result = security.resolve_within(self.working_dir, rel, allow_root=True, reject_symlinks=True).is_dir()
+            return (not result) if is_negated else result
 
         # step_succeeded('step_id')
-        m_step = re.match(r"step_succeeded\(['\"](.*)['\"]\)", cond)
+        m_step = re.fullmatch(r"step_succeeded\(['\"]([^'\"]+)['\"]\)", cond)
         if m_step:
             sid = m_step.group(1)
-            result = bool(self.step_results.get(sid) and self.step_results[sid].success)
+            with self._lock:
+                result = bool(self.step_results.get(sid) and self.step_results[sid].success)
+            return (not result) if is_negated else result
 
-        return (not result) if is_negated else result
+        return False

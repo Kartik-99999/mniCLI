@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from omnicli import runs
+from omnicli import runs, security
 from omnicli.paths import project_state_dir
 from omnicli.ui import (
     BADGE_FAILED,
@@ -445,10 +445,7 @@ def prepare_replay(ref: str, destination: str):
     replay_state = dict(state)
     replay_state.update(dir=str(target), phase="planned", pid=0, round=1, final={}, started_at=time.time(),
                         updated_at=time.time(), tasks=tasks)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(replay_state, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    security.atomic_write_json(state_path, replay_state, mode=0o600, private_parent=True, root=state_dir)
     runs.register_run({"dir": str(target), "goal": replay_state.get("goal", ""),
                        "project_name": replay_state.get("project_name") or target.name,
                        "phase": "planned", "lead": replay_state.get("lead", ""),
@@ -493,10 +490,13 @@ def prepare_fork(ref: str, task_id: str, agent: str, destination: Optional[str] 
     index = next((i for i, task in enumerate(tasks) if task.get("id") == task_id), None)
     if index is None:
         raise ValueError("task {!r} is not in this run".format(task_id))
+    from omnicli import security as _sec
     from omnicli.gitutil import safe_rev
     if safe_rev(tasks[index].get("commit")):
-        base_result = subprocess.run(["git", "rev-parse", "--verify", "{}^".format(safe_rev(tasks[index]["commit"]))],
-                                     cwd=str(source), capture_output=True, text=True)
+        base_result = subprocess.run(
+            _sec.safe_git_argv("rev-parse", "--verify", "{}^".format(safe_rev(tasks[index]["commit"]))),
+            cwd=str(source), env=_sec.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        )
         base = base_result.stdout.strip() if base_result.returncode == 0 else ""
     else:
         base = ""
@@ -506,7 +506,10 @@ def prepare_fork(ref: str, task_id: str, agent: str, destination: Optional[str] 
         if previous:
             base = previous
         else:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(source), capture_output=True, text=True)
+            head = subprocess.run(
+                _sec.safe_git_argv("rev-parse", "HEAD"),
+                cwd=str(source), env=_sec.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
             if head.returncode:
                 raise ValueError("fork requires a Git project with at least one commit")
             base = head.stdout.strip()
@@ -515,8 +518,10 @@ def prepare_fork(ref: str, task_id: str, agent: str, destination: Optional[str] 
     if target == source or target.exists():
         raise ValueError("fork destination must be a new directory: {}".format(target))
     branch = "omnicli/fork-{}-{}".format(re.sub(r"[^A-Za-z0-9_.-]+", "-", task_id), int(time.time()))
-    result = subprocess.run(["git", "worktree", "add", "-b", branch, str(target), base],
-                            cwd=str(source), capture_output=True, text=True)
+    result = subprocess.run(
+        _sec.safe_git_argv("worktree", "add", "-b", branch, str(target), base),
+        cwd=str(source), env=_sec.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
     if result.returncode:
         raise ValueError("could not create fork worktree: {}".format((result.stderr or result.stdout).strip()))
     for i, task in enumerate(tasks):
@@ -529,11 +534,9 @@ def prepare_fork(ref: str, task_id: str, agent: str, destination: Optional[str] 
     fork_state = dict(state)
     fork_state.update(dir=str(target), phase="planned", pid=0, final={}, started_at=time.time(),
                       updated_at=time.time(), tasks=tasks)
-    state_path = project_state_dir(target) / "state.json"
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(fork_state, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    state_dir = project_state_dir(target)
+    state_path = state_dir / "state.json"
+    _sec.atomic_write_json(state_path, fork_state, mode=0o600, private_parent=True, root=state_dir)
     workers = list(dict.fromkeys((state.get("workers") or []) + [agent]))
     runs.register_run({"dir": str(target), "goal": fork_state.get("goal", ""),
                        "project_name": (fork_state.get("project_name") or target.name) + " (fork)",

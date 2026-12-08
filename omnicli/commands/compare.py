@@ -69,13 +69,16 @@ def _verify_exit(task):
 
 
 def _commit_summary(folder, commit):
+    from omnicli import security
     from omnicli.gitutil import safe_rev
     commit = safe_rev(commit)
     if not commit:  # missing, or not a plain commit id (never pass state values to git as options)
         return ""
-    result = subprocess.run(["git", "show", "--stat", "--format=", "--end-of-options", commit], cwd=folder,
-                            capture_output=True, text=True)
-    return result.stdout.strip() if result.returncode == 0 else ""
+    result = subprocess.run(
+        security.safe_git_argv("show", "--stat", "--format=", "--end-of-options", commit),
+        cwd=folder, env=security.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    return security.sanitize_terminal_text(result.stdout.strip()) if result.returncode == 0 else ""
 
 
 def handler(args):

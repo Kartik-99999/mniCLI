@@ -272,12 +272,13 @@ def find_active_review(logs_dir: Path, tasks: List[Dict], alive: bool, known_age
     candidates = []
     for prompt in entries:
         match = pattern.match(prompt.name)
-        if not match:
+        if not match or prompt.is_symlink():
             continue
         try:
             started = prompt.stat().st_mtime
-            contents = prompt.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            from omnicli import security
+            contents, _tr, _sz = security.safe_read_text(prompt, root=logs_dir, max_bytes=500_000, reject_symlinks=True)
+        except (OSError, security.SecurityError):
             continue
         task_match = re.search(r"^TASK\s+([^\s:]+):", contents, re.M)
         if not task_match:
@@ -321,10 +322,12 @@ def _task_blockers(task: Dict, statuses: Dict[str, str], interrupted: bool) -> L
 
 def tail_lines(path: Optional[Path], count: int = TAIL_LINES, max_bytes: int = 16384) -> List[str]:
     """Last `count` non-empty lines of a (possibly huge) text file, cleaned of escape codes."""
-    if not path:
+    if not path or os.path.islink(str(path)):
         return []
     try:
-        with open(path, "rb") as fh:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - max_bytes))

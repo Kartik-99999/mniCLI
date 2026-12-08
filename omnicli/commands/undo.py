@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from omnicli import paths, runs
+from omnicli import paths, runs, security
 from omnicli.ui import (
     BADGE_FAILED,
     BADGE_INFO,
@@ -77,10 +77,10 @@ def add_parser(subparsers) -> None:
 # --------------------------------------------------------------------------- helpers
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    from omnicli import security
     try:
-        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, env=env)
+        return subprocess.run(security.safe_git_argv(*args), cwd=str(cwd), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=security.safe_git_env())
     except OSError as ex:  # git vanished / cwd missing
         return subprocess.CompletedProcess(["git", *args], 127, "", str(ex))
 
@@ -237,10 +237,9 @@ def _last_undo(task: Dict) -> Optional[Dict]:
 
 
 def _save_state(d: Path, state: Dict) -> None:
-    state_path = paths.project_state_dir(d) / "state.json"
-    tmp = state_path.with_name(f".state.undo-{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    sdir = paths.project_state_dir(Path(d).expanduser().resolve())
+    state_path = sdir / "state.json"
+    security.atomic_write_json(state_path, state, mode=0o600, private_parent=True, root=sdir)
 
 
 def _register(d: Path, state: Dict) -> None:
