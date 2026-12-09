@@ -43,6 +43,7 @@ COMMAND_MODULES = [
     "memory",       # omnicli memory lessons
     "timeline",     # omnicli timeline flight recorder
     "arena",        # omnicli arena bake-off
+    "eval_cmd",     # omnicli eval offline agent benchmarks & routing simulation
 ]
 
 

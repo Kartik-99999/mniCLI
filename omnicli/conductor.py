@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -429,41 +430,93 @@ class Conductor:
 
     def _usable(self, name: str) -> bool:
         with self.lock:
-            reset = self.quota_resets.get(name, {}).get("reset_at", 0)
+            raw_reset = self.quota_resets.get(name, {}).get("reset_at", 0)
+            try:
+                reset_val = float(raw_reset or 0)
+            except (TypeError, ValueError, OverflowError):
+                reset_val = 0.0
+            if not math.isfinite(reset_val):
+                reset_val = 0.0
+            if name in self.quota_down and reset_val <= time.time():
+                self.quota_down.discard(name)
+                self.down.pop(name, None)
             down = name in self.down and name not in self.quota_down
-            return name in self.workers and not down and float(reset or 0) <= time.time()
+            return name in self.workers and not down and reset_val <= time.time()
 
     def _vendor(self, name: str) -> str:
         spec = self.specs.get(name, {})
         return str(spec.get("vendor") or ("custom:" + name.lower())).strip().lower()
 
-    def _pick_worker(self, exclude: List[str]) -> Optional[str]:
+    def _pick_worker(self, exclude: List[str], category: str = "other") -> Optional[str]:
+        """Select an available worker balancing current load with objective category evidence."""
+        with self.lock:
+            options = [w for w in self.workers if self._usable(w) and w not in exclude]
+        if not options:
+            return None
+        try:
+            ranked = ledger.score_candidates(options, category=category or "other")
+            scores = {}
+            for row in ranked:
+                val = float(row.get("score", 0.5))
+                scores[row["agent"]] = val if math.isfinite(val) else 0.5
+        except Exception:
+            scores = {w: 0.5 for w in options}
         with self.lock:
             options = [w for w in self.workers if self._usable(w) and w not in exclude]
             if not options:
                 return None
             load = {w: sum(1 for r in self.running.values() if r["agent"] == w) for w in options}
-            return min(options, key=lambda w: (load[w], self.workers.index(w)))
+            return min(options, key=lambda w: (load[w], -scores.get(w, 0.5), self.workers.index(w)))
 
-    def _wait_for_worker(self, exclude: Optional[List[str]] = None) -> Optional[str]:
+    def _wait_for_worker(self, exclude: Optional[List[str]] = None,
+                         category: str = "other") -> Optional[str]:
         """Wait for the earliest known quota reset when every available worker is capped."""
-        excluded = exclude or []
+        excluded = set(exclude or ())
         while not self.stopping:
             latest_resets = ledger.active_quota_resets()
+            now = time.time()
             with self.lock:
-                self.quota_resets = latest_resets
-                worker = self._pick_worker(excluded)
-                if worker:
-                    return worker
-                resets = [float(self.quota_resets.get(name, {}).get("reset_at", 0) or 0)
-                          for name in self.workers if name not in self.down and name in self.quota_resets]
+                for agent_name, entry in latest_resets.items():
+                    old_raw = self.quota_resets.get(agent_name, {}).get("reset_at", 0)
+                    new_raw = entry.get("reset_at", 0)
+                    try:
+                        old_at = float(old_raw or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        old_at = 0.0
+                    try:
+                        new_at = float(new_raw or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(new_at) and (not math.isfinite(old_at) or new_at >= old_at):
+                        self.quota_resets[agent_name] = entry
+            worker = self._pick_worker(list(excluded), category=category)
+            if worker:
+                return worker
+            with self.lock:
+                now = time.time()
+                resets = []
+                for name in self.workers:
+                    if name in excluded:
+                        continue
+                    if name in self.down and name not in self.quota_down:
+                        continue
+                    raw_at = self.quota_resets.get(name, {}).get("reset_at", 0)
+                    try:
+                        reset_val = float(raw_at or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(reset_val) and reset_val > now:
+                        resets.append(reset_val)
             if not resets:
                 return None
             reset_at = min(resets)
             delay = max(0.0, reset_at - time.time())
             if delay <= 0:
                 continue
-            reset_text = datetime.datetime.fromtimestamp(reset_at).astimezone().strftime("%I:%M %p").lstrip("0")
+            try:
+                reset_text = datetime.datetime.fromtimestamp(reset_at).astimezone().strftime("%I:%M %p").lstrip("0")
+            except (OSError, OverflowError, ValueError):
+                reset_text = "soon"
             self.say(f"{BADGE_WARN} Work queued until an agent's usage resets at {reset_text}; waiting (Ctrl-C to pause).")
             time.sleep(min(30.0, delay))
         return None
@@ -477,13 +530,21 @@ class Conductor:
             ag.mark_unhealthy(name, reason)
 
     def _mark_quota_capped(self, name: str, reason: str, reset_at: float):
+        try:
+            reset_val = float(reset_at)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(reset_val):
+            return
         with self.lock:
-            self.quota_resets[name] = {"reset_at": float(reset_at), "reason": reason, "observed_at": time.time()}
+            self.quota_resets[name] = {"reset_at": reset_val, "reason": reason, "observed_at": time.time()}
             self.quota_down.add(name)
             self.down[name] = reason
-        self.say(f"{BADGE_WARN} {name} usage resets at "
-                 f"{datetime.datetime.fromtimestamp(reset_at).astimezone().strftime('%I:%M %p').lstrip('0')}; "
-                 "routing work to another agent.")
+        try:
+            reset_str = datetime.datetime.fromtimestamp(reset_val).astimezone().strftime("%I:%M %p").lstrip("0")
+        except (OSError, OverflowError, ValueError):
+            reset_str = "later"
+        self.say(f"{BADGE_WARN} {name} usage resets at {reset_str}; routing work to another agent.")
 
     def _run_red_team(self, task: Task, builder: str, workspace: Path, on_line=None) -> None:
         conductor_execution.run_red_team(self, task, builder, workspace, on_line=on_line)

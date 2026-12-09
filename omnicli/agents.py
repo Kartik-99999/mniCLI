@@ -439,26 +439,28 @@ _AGENT_ENV = {
 
 def agent_env(spec: Optional[Dict] = None) -> Dict[str, str]:
     """Environment for a child process. With `spec`, that AI CLI's own variables are added;
-    without it (verify commands, version checks) no AI credentials are included."""
+    without it (or with `_isolate_env=True`), no AI credentials are included."""
     names = set(_BASE_ENV)
     prefixes: List[str] = []
     passthrough: List[str] = []
-    if spec:
+    isolate = bool(spec and spec.get("_isolate_env"))
+    if spec and not isolate:
         extra_names, extra_prefixes = _AGENT_ENV.get(str(spec.get("id", "")), (set(), ()))
         names |= set(extra_names)
         prefixes += list(extra_prefixes)
         passthrough.extend(str(n) for n in (spec.get("env_passthrough") or []))
-    try:
-        from omnicli import settings
-        passthrough.extend(str(n) for n in (settings.get("env_passthrough") or []))
-    except Exception:
-        pass
+    if not isolate:
+        try:
+            from omnicli import settings
+            passthrough.extend(str(n) for n in (settings.get("env_passthrough") or []))
+        except Exception:
+            pass
     return security.filtered_env(
         extra_names=names,
         extra_prefixes=prefixes,
         passthrough=passthrough,
         strip=_STRIP_ENV,
-        allow_fake_env=True,
+        allow_fake_env=not isolate,
     )
 
 
@@ -712,7 +714,8 @@ def run_agent(
         entry["quota_problem"] = True
         if run.quota_reset_at:
             entry["quota_reset_at"] = run.quota_reset_at
-            ledger.record_quota_reset(name, run.quota_reset_at, run.failure_reason())
+            if (meta or {}).get("kind") != "eval_fake":
+                ledger.record_quota_reset(name, run.quota_reset_at, run.failure_reason())
     ledger.record(entry)
     return run
 

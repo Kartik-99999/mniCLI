@@ -53,6 +53,11 @@ def team_memory_path() -> Path:
     return omni_home() / "team_memory.jsonl"
 
 
+def evals_dir() -> Path:
+    """Stored reproducible evaluation reports (see omnicli/evals.py)."""
+    return omni_home() / "evals"
+
+
 def runs_registry_path() -> Path:
     """Index of every team run on this machine (see omnicli/runs.py)."""
     return omni_home() / "runs.json"

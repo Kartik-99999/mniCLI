@@ -45,8 +45,15 @@ def build_plan_prompt(goal: str, project_dir: Path, specs: Dict[str, Dict], work
         first = int(row.get("first_try", 0))
         count = int(row.get("tasks", 0))
         minutes = float(row.get("avg_seconds", 0)) / 60
-        skill_rows.append("- {}: {} {}/{} approved first try; average {:.1f} revisions, {:.1f} min".format(
-            category, row.get("agent", ""), first, count, float(row.get("avg_revisions", 0)), minutes))
+        evidence = row.get("evidence_score")
+        regressions = int(row.get("regressions", 0) or 0)
+        extra = ""
+        if evidence is not None:
+            extra += ", evidence {:.2f}".format(float(evidence))
+        if regressions:
+            extra += ", {} regressions".format(regressions)
+        skill_rows.append("- {}: {} {}/{} approved first try; average {:.1f} revisions, {:.1f} min{}".format(
+            category, row.get("agent", ""), first, count, float(row.get("avg_revisions", 0)), minutes, extra))
     performance = "\n".join(skill_rows) or "(not enough completed task history yet)"
     protected = list(protected_paths or [])
     protected_lines = ["- " + path for path in protected[:120]]
@@ -224,7 +231,7 @@ def build_worker_prompt(task: Task, goal: str, project_dir: Path, agent_name: st
 
 
 def build_review_prompt(task: Task, goal: str, agent: str, summary: str, changes: str,
-                        verify: Optional[Tuple[int, str]], revision: int, max_revisions: int) -> str:
+                        verify: Optional[Tuple[int, str, str]], revision: int, max_revisions: int) -> str:
     """Build the read-only task review prompt for the lead engineer."""
     if verify is None:
         vblock = "No automated check for this task."

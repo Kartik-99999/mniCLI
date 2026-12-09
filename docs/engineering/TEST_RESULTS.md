@@ -94,3 +94,23 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`python_architect`:** **PASS** (verified strict acyclic dependency DAGs across all 6 refactored module groups, full `__all__` facade parity, Python 3.9.6 stdlib-only compliance, lazy CLI startup imports, and `mock.patch` delegation contracts).
 - **`independent_reviewer`:** Static review **PASS** (confirmed all M1/M2 security/reliability guards preserved across extracted submodules; identified 4 minor non-blocking facade/edge-case improvements — `doctor._hook` full facade parity, `runs` in `status.__all__`, `human` `--add-dir` `specs.get` guard in `conductor_tasks.py`, and expanded `tests/test_modular_architecture.py` coverage — all 4 fixed and re-verified across the full 592-test host run).
+
+---
+
+## M4 — Intelligent Routing & Offline Evaluation Harness (`ledger.py`, `evals.py`, `eval_cmd.py`, `tests/test_evals.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M4-Edit)
+
+- **Command:** `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 608 tests in 48.965s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `542` baseline tests + `27` M1 (`tests/test_security.py`) + `17` M2 (`tests/test_runtime.py`) + `6` M3 (`tests/test_modular_architecture.py`) + `16` M4 (`tests/test_evals.py`).
+
+### 2. Targeted M4 Checks & Routing Simulation Smoke Run
+
+- **Compile & M4 Suite:** `python3 -m compileall -q omnicli tests && PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest tests.test_evals tests.test_skills tests.test_modular_architecture tests.test_cmd_tune tests.test_quota_caps -v` -> **`Ran 35 tests in 1.121s -> OK`**
+- **Routing Simulation CLI (`omnicli.cli eval --simulate-routing --no-save --json`):** exit `0`, `source="simulated"`, `evidence_passed=5/5` (`routing_accuracy=1.0`) vs round-robin `baseline_passed=4/5` (`baseline_accuracy=0.8`, `accuracy_delta=0.2`).
+
+### 3. Independent Review Gates
+
+- **`independent_reviewer` (`bf2d3c4a`):** Static source audit **PASS** (after catching and verifying resolution of in-session quota waiting `quota_down` recovery, lock-free `_pick_worker` / `_wait_for_worker`, `NaN`/`Infinity`/overflow validation in `ledger.py` & `evals.py`, `_isolate_env` credential isolation and skipping `record_quota_reset` for `eval_fake`, retry-after-policy-violation fail-closed handling, and `tests/test_evals.py` regression test coverage).

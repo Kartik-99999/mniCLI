@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime
+import math
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -100,19 +101,46 @@ def ask_lead_request(
                         host.lead = name
                 return data
             p = prompt + "\n\n" + (error or "Your previous reply could not be parsed.") + " Reply with only the corrected JSON."
+    now = time.time()
     with host.lock:
-        resets = [float(host.quota_resets.get(name, {}).get("reset_at", 0) or 0)
-                  for name in candidates if name not in host.down and
-                  float(host.quota_resets.get(name, {}).get("reset_at", 0) or 0) > time.time()]
+        resets = []
+        for name in candidates:
+            if name in host.down and name not in host.quota_down:
+                continue
+            raw_at = host.quota_resets.get(name, {}).get("reset_at", 0)
+            try:
+                reset_val = float(raw_at or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(reset_val) and reset_val > now:
+                resets.append(reset_val)
     if resets and not host.stopping:
         reset_at = min(resets)
-        reset_text = datetime.datetime.fromtimestamp(reset_at).astimezone().strftime("%I:%M %p").lstrip("0")
+        try:
+            reset_text = datetime.datetime.fromtimestamp(reset_at).astimezone().strftime("%I:%M %p").lstrip("0")
+        except (OSError, OverflowError, ValueError):
+            reset_text = "soon"
         host.say(f"{BADGE_WARN} All available leads are at a usage cap; waiting for {reset_text}.")
         while not host.stopping and time.time() < reset_at:
-            time.sleep(min(30.0, reset_at - time.time()))
+            delay = max(0.0, reset_at - time.time())
+            if delay <= 0:
+                break
+            time.sleep(min(30.0, delay))
             refreshed = ledger.active_quota_resets()
             with host.lock:
-                host.quota_resets = refreshed
+                for agent_name, entry in refreshed.items():
+                    old_raw = host.quota_resets.get(agent_name, {}).get("reset_at", 0)
+                    new_raw = entry.get("reset_at", 0)
+                    try:
+                        old_at = float(old_raw or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        old_at = 0.0
+                    try:
+                        new_at = float(new_raw or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(new_at) and (not math.isfinite(old_at) or new_at >= old_at):
+                        host.quota_resets[agent_name] = entry
         if not host.stopping:
             return host.ask_lead(kind, prompt, required_key, exclude_vendor=exclude_vendor,
                                  workspace=workspace, validate=validate)
@@ -225,13 +253,19 @@ def record_task_outcome(host, task: Task) -> None:
         return
     revisions = sum(1 for attempt in task.attempts
                     if attempt.get("result") in ("revise", "user requested revision"))
+    regressions = sum(
+        len(attempt.get("workflow_regressions") or [])
+        for attempt in task.attempts
+        if isinstance(attempt.get("workflow_regressions"), (list, tuple, set))
+    )
     agent = task.agent_used or next((attempt.get("agent") for attempt in reversed(task.attempts)
                                      if attempt.get("agent")), task.assignee)
     ledger.record_task_outcome({
         "ts": time.time(), "run_dir": str(host.dir), "task_id": task.id, "round": task.round,
         "category": task.category, "agent": agent, "status": task.status,
         "approved_first_try": task.status == "done" and revisions == 0,
-        "revisions": revisions, "duration_sec": round(task.duration_sec, 1),
+        "revisions": revisions, "workflow_regressions": regressions,
+        "duration_sec": round(task.duration_sec, 1),
     })
     task.outcome_recorded = True
 
@@ -356,7 +390,7 @@ def execute_task(host, t: Task) -> None:
     interaction = t.verify in linked_checks or bool(workflows.interaction_commands(host.workflows, [t]))
     tried: List[str] = []
     agent = "human" if t.assignee == "human" and host.cfg.human_worker else (
-        t.assignee if host._usable(t.assignee) else host._pick_worker(exclude=[]))
+        t.assignee if host._usable(t.assignee) else host._pick_worker(exclude=[], category=t.category))
     if agent and agent != t.assignee:
         host.say(f"{BADGE_WARN} {t.id}: {t.assignee} unavailable, giving it to {agent}")
     revision, feedback = 0, ""
@@ -365,14 +399,14 @@ def execute_task(host, t: Task) -> None:
         revision, feedback = last.get("revision", 0) + 1, last["feedback"]
         if agent != "human":
             previous_builders = [a["agent"] for a in t.attempts if a.get("result") == "revise"]
-            agent = host._pick_worker(exclude=previous_builders + ["human"]) or agent
+            agent = host._pick_worker(exclude=previous_builders + ["human"], category=t.category) or agent
     before_dirty = host._dirty_fingerprint(workspace) if host.git and t.owns else None
 
     while True:
         if host.stopping:
             return
         if agent is None:
-            agent = host._wait_for_worker()
+            agent = host._wait_for_worker(category=t.category)
             if agent:
                 host.say(f"{BADGE_INFO} {t.id} resumed with {c_cyan(agent)} after its quota reset")
                 continue
@@ -451,7 +485,7 @@ def execute_task(host, t: Task) -> None:
             elif run.auth_problem or run.quota_problem or run.error:
                 host._mark_down(agent, run.failure_reason())
             tried.append(agent)
-            agent = host._pick_worker(exclude=tried)
+            agent = host._pick_worker(exclude=tried, category=t.category)
             if agent:
                 host.say(f"{BADGE_INFO} {t.id} reassigned to {c_cyan(agent)}")
             continue
@@ -579,7 +613,7 @@ def execute_task(host, t: Task) -> None:
         revision += 1
         if agent != "human" and (regressions or behavior_problem):
             previous_builders = [a["agent"] for a in t.attempts if a.get("result") == "revise"]
-            alternate = host._pick_worker(exclude=tried + previous_builders + ["human"])
+            alternate = host._pick_worker(exclude=tried + previous_builders + ["human"], category=t.category)
             if alternate:
                 host.say(f"{BADGE_INFO} {t.id}: giving the failed checks to {c_cyan(alternate)} for revision")
                 agent = alternate
