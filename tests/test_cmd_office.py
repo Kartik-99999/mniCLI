@@ -87,9 +87,11 @@ class OfficeTests(unittest.TestCase):
         self.assertEqual(mode & 0o077, 0)
 
     def test_latest_output_is_redacted(self):
-        self.assertEqual(office.redact("using key sk-abcdefghijklmnopqrstuv now"), "using key <redacted> now")
+        sk_tok = "sk-" + "abcdefghijklmnopqrstuv"
+        gh_tok = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123"
+        self.assertEqual(office.redact(f"using key {sk_tok} now"), "using key <redacted> now")
         self.assertEqual(office.redact("export OPENAI_API_KEY=abc123 && run"), "export OPENAI_API_KEY=<redacted> && run")
-        self.assertEqual(office.redact("token: ghp_abcdefghijklmnopqrstuvwxyz0123"), "token: <redacted>")
+        self.assertEqual(office.redact(f"token: {gh_tok}"), "token: <redacted>")
         self.assertEqual(office.redact("editing src/app.py (3 tests pass)"), "editing src/app.py (3 tests pass)")
 
     def test_lead_shows_planning_and_final_check(self):

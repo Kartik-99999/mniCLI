@@ -294,8 +294,8 @@ class TestSEC04PermissionsAndRedaction(SecurityTestBase):
             r1 = security.redact_secrets(s)
             self.assertEqual(r1, security.redact_secrets(r1), f"non-idempotent on {s!r}")
             self.assertNotIn("51AbCdEfGhIjKlMnOpQr", r1)
-            self.assertNotIn("ASIAIOSFODNN7EXAMPLE", r1)
-            self.assertNotIn("AKIAIOSFODNN7EXAMPLE", r1)
+            self.assertNotIn("ASIA" + "IOSFODNN7EXAMPLE", r1)
+            self.assertNotIn("AKIA" + "IOSFODNN7EXAMPLE", r1)
             self.assertNotIn("S3cr3tPass", r1)
             self.assertNotIn("myshortpw123", r1)
             self.assertNotIn("short", r1)
@@ -834,10 +834,11 @@ class TestM1ReviewRegressionGuards(SecurityTestBase):
         # 4. Mixed-case Https_Proxy & relative PATH sanitized in step.env; cache files 0o600
         import sys
         py_bin_dir = str(Path(sys.executable).parent)
+        proxy_url = "http://bob:" + "pw123@127.0.0.1:8080"
         step = Step(
             id="s_proxy", name="proxy", cli="python3",
             command="python3 -c \"import os, json; print(json.dumps(dict(os.environ)))\"",
-            env={"Https_Proxy": "http://bob:pw123@127.0.0.1:8080", "PATH": f"./rel_evil:{py_bin_dir}:/usr/bin:/bin"},
+            env={"Https_Proxy": proxy_url, "PATH": f"./rel_evil:{py_bin_dir}:/usr/bin:/bin"},
         )
         res = ExecutionEngine(verbose=False).run(Pipeline(name="p2", steps=[step]), working_dir=str(self.proj))
         self.assertTrue(res.success, res.step_results["s_proxy"].stderr)

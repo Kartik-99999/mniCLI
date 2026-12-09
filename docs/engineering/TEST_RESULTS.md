@@ -174,3 +174,28 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`qa_engineer` (`12538f8d`):** Designed prioritized P0/P1/P2 coverage matrix mapping concrete edge/concurrency/recovery gaps cleanly without padding.
 - **`independent_reviewer` (`02e4fcef`):** Static audit **VERDICT: PASS** after resolving import-time `OMNICLI_HOME` `atexit` cleanup, deterministic stdout readiness handshake replacing fixed sleep in `test_runtime_proc.py`, `CancelToken`/`Timer` teardown, `try/finally` + `--json` stream redirection in `scripts/measure_coverage.py`, and real `execute_pool` exclusive-task anti-starvation verification.
+
+---
+
+## M7 — GitHub Actions CI/CD Workflows (`.github/workflows/{ci,security}.yml`, `scripts/ci_checks.py`, `tests/test_ci_workflows.py`)
+
+### 1. Full Test Suite & Coverage Gate (Unsandboxed Host Execution Post-Final-M7-Edit)
+
+- **Command:** `PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py" && /Library/Developer/CommandLineTools/usr/bin/python3 scripts/measure_coverage.py --critical-only --json > /tmp/omnicli_m7_cov2.json && /Library/Developer/CommandLineTools/usr/bin/python3 scripts/ci_checks.py --check-coverage /tmp/omnicli_m7_cov2.json --min-critical 85.0`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 644 tests in 67.913s` -> **`OK`** (`0` failures, `0` errors, `0` skipped); coverage gate **`[PASS] OmniCLI CI checks passed.`**
+- **Aggregate Coverage Across All 644 Tests:**
+  - **Critical Modules (`18` modules):** **`90.5%`**
+  - **Overall (`omnicli/` package):** **`85.4%`**
+- **Breakdown:** `634` prior tests + `10` new M7 workflow security, AST Python 3.9 compatibility, TOML fallback, and artifact/bench gate tests (`tests/test_ci_workflows.py`).
+
+### 2. Targeted M7 Checks (Standard Sandbox Post-Final-M7-Edit)
+
+- **Bytecode Compile, Static/Security/Workflow Audit, YAML Parse & M7 Suite:** `python3 -m compileall -q -f omnicli tests scripts bin && python3 scripts/ci_checks.py && python3 -c 'import yaml, pathlib; [yaml.safe_load(p.read_text()) for p in sorted(pathlib.Path(".github/workflows").glob("*.yml"))]; print("YAML_OK")' && PYTHONPATH=. python3 -m unittest -v tests.test_ci_workflows` -> `[PASS] OmniCLI CI checks passed.`, `YAML_OK`, **`Ran 10 tests in 0.674s -> OK`**.
+- **Pinned GitHub Action SHAs Verified via `git ls-remote --tags`:** `actions/checkout@11d5960a326750d5838078e36cf38b85af677262` (`v4.4.0`), `actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065` (`v5.6.0`), `actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02` (`v4.6.2`).
+- **Disclosed Limitation:** Local host verification ran on macOS arm64 Python 3.9.6; remote GitHub Actions execution across `ubuntu-latest` (including Ubuntu 24.04 AppArmor+`bubblewrap`) and `macos-latest` (`Python 3.9–3.13`) triggers after remote push and depends on repository Actions enablement (not claimed as remotely executed before live CI logs are observed).
+
+### 3. Independent Review Gates
+
+- **`devops_release_engineer` (`0373284f`):** Designed hardened CI matrix & `ci_checks.py`, surfacing Ubuntu 24.04 `bubblewrap` AppArmor userns gating, macOS `hostedtoolcache` sandbox considerations, `setuptools>=77` `Metadata-Version: 2.4` wheel handling, and step-indentation audit cases.
+- **`independent_reviewer` (`3471e796`):** First review caught Python 3.9 `_load_toml` key escaping/empty-key/`=`/inline-table edge cases, YAML `#` comment / permission-spacing / block-scalar bypasses in `ci_checks.py`, `venv-wheel` `pip` upgrade need, and missing regression tests; after all fixes, re-audited and returned **Verdict: PASS**.

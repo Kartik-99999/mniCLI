@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "engineering/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master, "engineering/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-hygiene:
+    name: Static & Security Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.9 (minimum supported version)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.9"
+
+      - name: Bytecode compile all Python sources
+        run: python -m compileall -q -f omnicli tests scripts bin
+
+      - name: Run AST Py3.9 compat, zero-deps, secret/flag, and workflow audit
+        run: python scripts/ci_checks.py
+
+  test-matrix:
+    name: Test Matrix (${{ matrix.os }}, py${{ matrix.python-version }})
+    needs: static-hygiene
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install and verify Linux bubblewrap sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            if [ -e /etc/apparmor.d/abi/4.0 ] && command -v apparmor_parser >/dev/null 2>&1; then
+              sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            else
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+          fi
+          bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Run unittest suite
+        run: |
+          OMNICLI_HOME="$(python -c 'import os, tempfile; print(os.path.realpath(tempfile.mkdtemp(prefix="omnicli-ci-home-")))')"
+          export OMNICLI_HOME
+          trap 'rm -rf "$OMNICLI_HOME"' EXIT
+          PYTHONPATH=. python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Measure critical module coverage and enforce gate
+        run: |
+          COV_JSON="$RUNNER_TEMP/coverage.json"
+          python scripts/measure_coverage.py --critical-only --json > "$COV_JSON"
+          python scripts/ci_checks.py --check-coverage "$COV_JSON" --min-critical 85.0
+          python - <<'PY' "$COV_JSON" >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          print(f"### Coverage ({sys.platform}, Python {sys.version.split()[0]})")
+          print(f"- **Tests**: {data['tests_run']} ran (F={data['failures']}, E={data['errors']}, S={data['skipped']})")
+          print(f"- **Overall**: {data['overall_pct']}% ({data['total_hit_lines']}/{data['total_exec_lines']})")
+          print(f"- **Critical modules**: {data['critical_pct']}% ({data['critical_hit_lines']}/{data['critical_exec_lines']})")
+          PY
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/coverage.json
+          if-no-files-found: error
+          retention-days: 14
+
+  packaging:
+    name: Packaging & Isolated Venv Smoke Test
+    needs: static-hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.9
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.9"
+
+      - name: Build wheel and sdist via PEP 517 isolation
+        run: |
+          rm -rf dist build *.egg-info
+          python -m venv --clear "$RUNNER_TEMP/build-venv"
+          "$RUNNER_TEMP/build-venv/bin/python" -m pip install "pip>=23,<26" "build>=1.0,<2"
+          "$RUNNER_TEMP/build-venv/bin/python" -m build --outdir dist
+
+      - name: Verify wheel & sdist contents and install into isolated venv
+        run: |
+          python -m venv --clear "$RUNNER_TEMP/venv-wheel"
+          "$RUNNER_TEMP/venv-wheel/bin/python" -m pip install "pip>=23,<26"
+          "$RUNNER_TEMP/venv-wheel/bin/python" -m pip install --no-deps --no-index --find-links dist omnicli
+          SITE_PKG="$("$RUNNER_TEMP/venv-wheel/bin/python" -c "import sysconfig; print(sysconfig.get_path('purelib'))")"
+          python scripts/ci_checks.py --check-dist dist --site-packages "$SITE_PKG"
+
+      - name: Run isolated CLI and office-assets smoke tests (wheel + sdist)
+        run: |
+          SMOKE_HOME="$(python -c 'import os, tempfile; print(os.path.realpath(tempfile.mkdtemp(prefix="omnicli-smoke-home-")))')"
+          trap 'rm -rf "$SMOKE_HOME"' EXIT
+          export OMNICLI_HOME="$SMOKE_HOME"
+
+          VER="$("$RUNNER_TEMP/venv-wheel/bin/omnicli" --version)"
+          echo "omnicli --version -> $VER"
+          test "$VER" = "omnicli v2.0.0"
+
+          CVER="$("$RUNNER_TEMP/venv-wheel/bin/cliconnect" --version)"
+          echo "cliconnect --version -> $CVER"
+          test "$CVER" = "omnicli v2.0.0"
+
+          "$RUNNER_TEMP/venv-wheel/bin/omnicli" eval --simulate-routing --no-save --json > "$RUNNER_TEMP/eval_sim.json"
+          python - <<'PY' "$RUNNER_TEMP/eval_sim.json" "$SMOKE_HOME"
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert data["source"] == "simulated", data
+          assert data["evidence_passed"] == data["total_scenarios"], data
+          assert not (pathlib.Path(sys.argv[2]) / "evals").exists(), "--no-save wrote evals dir"
+          PY
+
+          "$RUNNER_TEMP/venv-wheel/bin/python" -c "from omnicli.commands import office; assert 'OmniCLI Office' in office.OFFICE_HTML and 'script-src' in office.OFFICE_CSP"
+
+          python -m venv --clear "$RUNNER_TEMP/venv-sdist"
+          "$RUNNER_TEMP/venv-sdist/bin/python" -m pip install "pip>=23,<26"
+          "$RUNNER_TEMP/venv-sdist/bin/python" -m pip install --no-deps dist/omnicli-*.tar.gz
+          SVER="$("$RUNNER_TEMP/venv-sdist/bin/omnicli" --version)"
+          test "$SVER" = "omnicli v2.0.0"
+          "$RUNNER_TEMP/venv-sdist/bin/python" -c "from omnicli.commands import office; assert 'OmniCLI Office' in office.OFFICE_HTML and 'script-src' in office.OFFICE_CSP"
+
+      - name: Generate and verify SHA256 artifact checksums
+        run: |
+          (
+            cd dist
+            python - <<'PY'
+          import hashlib, pathlib
+          files = sorted(p for p in pathlib.Path(".").iterdir() if p.is_file() and (p.name.endswith(".whl") or p.name.endswith(".tar.gz")))
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files]
+          pathlib.Path("SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload built distributions and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist-artifacts
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  benchmark-smoke:
+    name: Benchmark Smoke Verification
+    needs: static-hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run benchmark smoke suite
+        run: |
+          BENCH_JSON="$RUNNER_TEMP/benchmark.json"
+          python scripts/benchmark.py --runs 3 --json > "$BENCH_JSON"
+          python scripts/ci_checks.py --check-bench "$BENCH_JSON" --expected-runs 3
+          cat "$BENCH_JSON"
+
+      - name: Upload benchmark smoke output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: benchmark-smoke
+          path: ${{ runner.temp }}/benchmark.json
+          if-no-files-found: error
+          retention-days: 14

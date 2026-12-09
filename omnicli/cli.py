@@ -250,10 +250,20 @@ def _parse_toml_scalar(raw: str) -> Any:
         inner = s[1:-1].strip()
         if inner:
             for part in _split_toml_top_level(inner):
-                k, _, v = part.partition("=")
-                k_clean = k.strip().strip('"').strip("'")
-                if k_clean:
-                    obj[k_clean] = _parse_toml_scalar(v)
+                kv = _split_toml_kv(part)
+                if kv is None:
+                    continue
+                k_raw, v_raw = kv
+                key_parts = _split_toml_key(k_raw)
+                if not key_parts:
+                    raise ValueError(f"empty TOML inline-table key in {part!r}")
+                cur = obj
+                for k_seg in key_parts[:-1]:
+                    nxt = cur.setdefault(k_seg, {})
+                    if not isinstance(nxt, dict):
+                        raise ValueError(f"TOML key conflict on segment {k_seg!r}")
+                    cur = nxt
+                cur[key_parts[-1]] = _parse_toml_scalar(v_raw)
         return obj
     try:
         return int(s, 0)
@@ -285,6 +295,95 @@ def _strip_toml_comment(line: str) -> str:
     return line
 
 
+def _split_toml_kv(text: str) -> Optional[Tuple[str, str]]:
+    """Split a TOML key = value line on the first unquoted '='."""
+    q = ""
+    esc = False
+    for idx, ch in enumerate(text):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and q == '"':
+            esc = True
+            continue
+        if q:
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+        elif ch == "=":
+            return text[:idx], text[idx + 1:]
+    return None
+
+
+def _split_toml_key(k_raw: str) -> List[str]:
+    """Split a TOML dotted key path, preserving quotes, escapes, whitespace, and empty quoted keys."""
+    segments: List[str] = []
+    buf: List[str] = []
+    q = ""
+    esc = False
+    for ch in k_raw:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and q == '"':
+            buf.append(ch)
+            esc = True
+            continue
+        if q:
+            buf.append(ch)
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            buf.append(ch)
+        elif ch == ".":
+            segments.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+    segments.append("".join(buf))
+
+    parts: List[str] = []
+    for raw_seg in segments:
+        seg = raw_seg.strip()
+        if len(seg) >= 2 and seg[0] == '"' and seg[-1] == '"':
+            parts.append(_decode_toml_basic_str(seg[1:-1]))
+        elif len(seg) >= 2 and seg[0] == "'" and seg[-1] == "'":
+            parts.append(seg[1:-1])
+        elif seg:
+            parts.append(seg)
+    return parts
+
+
+def _bracket_balance(text: str) -> int:
+    """Return net [ / { nesting depth outside string literals for multiline TOML values."""
+    q = ""
+    esc = False
+    depth = 0
+    for ch in text:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and q == '"':
+            esc = True
+            continue
+        if q:
+            if ch == q:
+                q = ""
+            continue
+        if ch in ('"', "'"):
+            q = ch
+        elif ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth -= 1
+    return depth
+
+
 def _load_toml(content: str) -> Dict[str, Any]:
     """Load TOML via stdlib tomllib (3.11+), tomli, or pure Python 3.9 pipeline subset fallback."""
     try:
@@ -297,14 +396,36 @@ def _load_toml(content: str) -> Dict[str, Any]:
         except ImportError:
             pass
 
+    logical_lines: List[str] = []
+    pending_parts: List[str] = []
+    pending_depth = 0
+    for raw_line in content.splitlines():
+        stripped = _strip_toml_comment(raw_line).strip()
+        if not stripped:
+            continue
+        if pending_parts:
+            pending_parts.append(stripped)
+            pending_depth += _bracket_balance(stripped)
+            if pending_depth <= 0:
+                logical_lines.append(" ".join(pending_parts))
+                pending_parts.clear()
+                pending_depth = 0
+            continue
+        if _split_toml_kv(stripped) is not None and _bracket_balance(stripped) > 0:
+            pending_parts.append(stripped)
+            pending_depth = _bracket_balance(stripped)
+        else:
+            logical_lines.append(stripped)
+    if pending_parts:
+        logical_lines.append(" ".join(pending_parts))
+
     root: Dict[str, Any] = {}
     target: Dict[str, Any] = root
-    for raw_line in content.splitlines():
-        line = _strip_toml_comment(raw_line).strip()
-        if not line:
-            continue
+    for line in logical_lines:
         if line.startswith("[[") and line.endswith("]]"):
-            path_parts = [p.strip().strip('"').strip("'") for p in line[2:-2].split(".")]
+            path_parts = _split_toml_key(line[2:-2])
+            if not path_parts:
+                raise ValueError(f"empty TOML array-of-tables key in {line!r}")
             cur = root
             for part in path_parts[:-1]:
                 nxt = cur.setdefault(part, {})
@@ -317,7 +438,9 @@ def _load_toml(content: str) -> Dict[str, Any]:
             target = new_item
             continue
         if line.startswith("[") and line.endswith("]"):
-            path_parts = [p.strip().strip('"').strip("'") for p in line[1:-1].split(".")]
+            path_parts = _split_toml_key(line[1:-1])
+            if not path_parts:
+                raise ValueError(f"empty TOML table key in {line!r}")
             cur = root
             for part in path_parts:
                 nxt = cur.setdefault(part, {})
@@ -326,12 +449,18 @@ def _load_toml(content: str) -> Dict[str, Any]:
                 cur = nxt
             target = cur
             continue
-        if "=" in line:
-            k_raw, _, v_raw = line.partition("=")
-            key_parts = [p.strip().strip('"').strip("'") for p in k_raw.split(".")]
+        kv = _split_toml_kv(line)
+        if kv is not None:
+            k_raw, v_raw = kv
+            key_parts = _split_toml_key(k_raw)
+            if not key_parts:
+                raise ValueError(f"empty TOML key in {line!r}")
             cur = target
             for part in key_parts[:-1]:
-                cur = cur.setdefault(part, {})
+                nxt = cur.setdefault(part, {})
+                if not isinstance(nxt, dict):
+                    raise ValueError(f"TOML key conflict on segment {part!r}")
+                cur = nxt
             cur[key_parts[-1]] = _parse_toml_scalar(v_raw)
     return root
 
