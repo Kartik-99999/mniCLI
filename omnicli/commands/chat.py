@@ -16,18 +16,54 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import json
 import os
 import re
 import shlex
 import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from omnicli import paths, runs, security, settings
+from omnicli.commands._chat_prompt import (
+    _IMAGE_REF_RE,
+    _PATH_RE,
+    _WORD,
+    ACTION_RE,
+    AI_ALLOWED_COMMANDS,
+    AI_COMMAND_SCHEMA,
+    AI_CONFIG_SUBCOMMANDS,
+    AI_CONFIRM_COMMANDS,
+    DIR_COMMANDS,
+    HELP,
+    HISTORY_TURNS,
+    IMAGE_EXTS,
+    LOCAL_COMMANDS,
+    PASSTHROUGH,
+    TURN_CHARS,
+    _slug,
+    build_chat_prompt,
+    default_project,
+    find_image_paths,
+    parse_reply,
+    sanitize_command,
+    suggest,
+    summarize_state,
+)
+from omnicli.commands._chat_tui import (
+    SLASH_COMMAND_ORDER,
+    SLASH_DESCRIPTIONS,
+    _Spinner,
+    _cell_width,
+    _enable_history,
+    _input_view,
+    _menu_rows,
+    _readline_command_completer,
+    _save_history,
+    choose_slash_completion,
+    read_chat_line,
+    slash_command_matches,
+)
 from omnicli.ui import (
     BADGE_FAILED,
     BADGE_INFO,
@@ -42,563 +78,23 @@ from omnicli.ui import (
 
 NAMES = ["chat"]
 
-HISTORY_TURNS = 8          # conversation turns sent to the AI each message
-TURN_CHARS = 1500          # each remembered turn is trimmed to this
-ACTION_RE = re.compile(r"^\s*[`*_]*ACTION[`*_]*\s*:[`*_]*\s*[`*_]*(\{.*\})[`*_]*\s*$", re.I)
+__all__ = [
+    "ACTION_RE", "AI_ALLOWED_COMMANDS", "AI_COMMAND_SCHEMA",
+    "AI_CONFIG_SUBCOMMANDS", "AI_CONFIRM_COMMANDS", "DIR_COMMANDS", "HELP",
+    "HISTORY_TURNS", "IMAGE_EXTS", "LOCAL_COMMANDS", "NAMES", "PASSTHROUGH",
+    "SLASH_COMMAND_ORDER", "SLASH_DESCRIPTIONS", "TURN_CHARS", "_IMAGE_REF_RE",
+    "_PATH_RE", "_Spinner", "_WORD", "_cell_width", "_enable_history",
+    "_input_view", "_menu_rows", "_readline_command_completer", "_save_history",
+    "_slug", "ChatSession", "add_parser", "build_chat_prompt",
+    "choose_slash_completion", "default_project", "find_image_paths",
+    "parse_reply", "read_chat_line", "run", "sanitize_command",
+    "slash_command_matches", "suggest", "summarize_state",
+]
 
-# Commands the AI may run for you. Anything that changes things still asks you itself
-# (undo/resume/review --fix confirm), and -y/--yes is always stripped from AI proposals.
-# What the AI may run for you, as a strict schema: {command: ({flag: value_rule}, max positional args)}.
-# value_rule is None for a plain switch, or a regex the flag's value must fully match. Anything not
-# listed (other flags, -y/--yes, -o/--output, --add-dir, --fix, combined short flags like -qy, "--x=y"
-# forms) is refused, so text the AI reads (e.g. a hostile file in the project) can't smuggle options in.
-_WORD = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
-AI_COMMAND_SCHEMA = {
-    "status":   ({"--json": None}, 1),
-    "runs":     ({"--all": None, "--json": None}, 0),
-    "usage":    ({"--days": r"\d{1,4}", "--since": r"\d{4}-\d{2}-\d{2}", "--by": r"agent|kind|run|day",
-                  "--agent": _WORD, "--json": None}, 0),
-    "logs":     ({"--agent": _WORD, "--lead": None, "--prompt": None, "--stderr": None, "--list": None,
-                  "--tail": r"\d{1,5}", "--json": None}, 1),
-    "export":   ({"--format": r"md|json|html"}, 1),
-    "doctor":   ({"--json": None}, 0),
-    "agents":   ({}, 0),
-    "config":   ({}, 2),
-    "undo":     ({"--list": None, "--json": None}, 1),
-    "rewind":   ({"--list": None, "--json": None}, 1),
-    "continue": ({}, 0),
-    "resume":   ({}, 1),
-    "review":   ({"--json": None, "--lead": _WORD}, 40),
-}
-AI_ALLOWED_COMMANDS = set(AI_COMMAND_SCHEMA)
-AI_CONFIG_SUBCOMMANDS = {"list", "get", "path", None}
-# AI-proposed commands that change files or spend AI quota: always ask the user first.
-AI_CONFIRM_COMMANDS = {"undo", "rewind", "continue", "resume", "review"}
-# Commands that take -d DIR; chat fills in the current project automatically.
-DIR_COMMANDS = {"status", "logs", "export", "undo", "rewind", "review", "usage"}
-# Slash commands passed straight through to the matching `omnicli <command>`.
-PASSTHROUGH = {"status", "runs", "usage", "logs", "undo", "rewind", "export", "review", "doctor",
-               "agents", "config", "continue", "resume", "init", "models"}
-
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic"}
-# a dropped file arrives as  /path/with\ escaped\ spaces.png  or  '/quoted path.png'  or  "/quoted.png"
-_PATH_RE = re.compile(r"""'([^'\n]+)'|"([^"\n]+)"|((?:~|/)(?:\\.|[^\s\\'"])+)""")
-_IMAGE_REF_RE = re.compile(r"\[Image #(\d+)\]")
-
-
-def find_image_paths(line: str) -> List[Tuple[int, int, str]]:
-    """(start, end, real path) for every existing image file path in the typed/dropped text."""
-    found = []
-    for m in _PATH_RE.finditer(line):
-        raw = m.group(1) or m.group(2)
-        cand = raw if raw is not None else re.sub(r"\\(.)", r"\1", m.group(3))
-        p = Path(cand).expanduser()
-        try:
-            if p.suffix.lower() in IMAGE_EXTS and p.is_file():
-                found.append((m.start(), m.end(), str(p.resolve())))
-        except OSError:
-            continue
-    return found
-
-
-LOCAL_COMMANDS = {"help", "exit", "quit", "clear", "project", "new", "build", "lead", "workers", "model",
-                  "lead-model", "effort", "lead-effort", "team", "setup", "office"}
-
-
-def suggest(word: str, choices) -> "Optional[str]":
-    """Closest known command for a typo (e.g. 'ussage' -> 'usage'), or None."""
-    import difflib
-    hits = difflib.get_close_matches(word.lower(), sorted(choices), n=1, cutoff=0.7)
-    return hits[0] if hits else None
-
-
-def slash_command_matches(line: str, commands=None) -> List[str]:
-    """Slash commands available for readline completion at the start of a chat line."""
-    if not line.startswith("/") or any(ch.isspace() for ch in line):
-        return []
-    choices = commands if commands is not None else (LOCAL_COMMANDS | PASSTHROUGH)
-    prefix = line.lower()
-    priority = {name: index for index, name in enumerate(SLASH_COMMAND_ORDER)}
-    ordered = sorted(choices, key=lambda name: (priority.get(name, len(priority)), name))
-    return ["/" + name for name in ordered if ("/" + name).startswith(prefix)]
-
-
-def _readline_command_completer(text: str, state: int):
-    if state == 0:
-        try:
-            import readline
-            line = readline.get_line_buffer()
-        except Exception:
-            return None
-        matches = slash_command_matches(line)
-        if text:
-            matches = [value for value in matches if value.lower().startswith(text.lower())]
-        _readline_command_completer.matches = matches
-    matches = getattr(_readline_command_completer, "matches", [])
-    return matches[state] if state < len(matches) else None
-
-
-SLASH_DESCRIPTIONS = {
-    "agents": "show available AI coding CLIs",
-    "build": "start a team build directly",
-    "clear": "clear the chat conversation",
-    "config": "view or change OmniCLI settings",
-    "continue": "continue the latest unfinished run",
-    "doctor": "check OmniCLI and agent setup",
-    "effort": "choose an AI's reasoning effort",
-    "exit": "leave chat",
-    "export": "export a run report",
-    "help": "show chat commands",
-    "lead": "choose the AI that plans and reviews",
-    "lead-effort": "choose the lead model's reasoning effort",
-    "lead-model": "choose the model used for lead calls",
-    "logs": "view agent prompts and output",
-    "model": "choose the model used for worker tasks",
-    "models": "list models each CLI supports",
-    "new": "switch to a new project folder",
-    "office": "open the animated live team view",
-    "project": "show or switch the project folder",
-    "resume": "resume a saved team run",
-    "review": "ask an AI to review the project",
-    "rewind": "undo a task checkpoint",
-    "runs": "list saved team runs",
-    "setup": "configure the team and defaults",
-    "status": "show live team progress",
-    "team": "view, build, or restore a custom team",
-    "undo": "undo a task checkpoint",
-    "usage": "show agent usage and time",
-    "workers": "choose which AIs build tasks",
-}
-SLASH_COMMAND_ORDER = ["model", "team", "status", "office", "workers", "lead", "lead-model", "lead-effort", "effort",
-                      "build", "help", "models", "setup"]
-
-
-def choose_slash_completion(line: str, matches: List[str], selected: int) -> Optional[str]:
-    """Return the completion to insert, or None when Enter should run an exact command."""
-    if not matches:
-        return None
-    candidate = matches[selected % len(matches)]
-    if candidate.lower() == line.lower():
-        return None
-    return candidate + " "
-
-
-def _menu_rows(matches: List[str], selected: int, width: int, height: int) -> List[str]:
-    """Compact command dropdown with a highlighted row and keyboard hints."""
-    if not matches:
-        return []
-    option_rows = max(1, min(8, height - 5))
-    start = min(max(0, selected - option_rows + 1), max(0, len(matches) - option_rows))
-    shown = matches[start:start + option_rows]
-    content_width = max(20, width - 2)
-    rows = ["  Slash commands"]
-    for offset, command in enumerate(shown):
-        index = start + offset
-        marker = "›" if index == selected else " "
-        label = command.ljust(16)
-        description = SLASH_DESCRIPTIONS.get(command[1:], "run this OmniCLI command")
-        row = f" {marker} {label} {description}"[:content_width]
-        if index == selected and not os.environ.get("NO_COLOR"):
-            row = "\033[44m\033[97m" + row.ljust(content_width) + "\033[0m"
-        rows.append(row)
-    if len(matches) > len(shown):
-        rows.append(f"  {start + 1}-{start + len(shown)} of {len(matches)} commands")
-    rows.append("  ↑/↓ choose · Enter select · Esc close")
-    return rows
-
-
-def _cell_width(char: str) -> int:
-    import unicodedata
-    if unicodedata.combining(char):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-
-
-def _input_view(line: str, cursor: int, width: int) -> Tuple[str, int]:
-    """Horizontal viewport for the single-row input; return visible text and caret column."""
-    prefix = [0]
-    for char in line:
-        prefix.append(prefix[-1] + _cell_width(char))
-    cursor_width = prefix[cursor]
-    left_target = max(0, cursor_width - width + 1)
-    left = 0
-    while left < cursor and prefix[left + 1] <= left_target:
-        left += 1
-    right = left
-    while right < len(line) and prefix[right + 1] - prefix[left] <= width:
-        right += 1
-    return line[left:right], cursor_width - prefix[left]
-
-
-def read_chat_line(prompt: str) -> str:
-    """Read a chat line with an inline, arrow-selectable slash-command menu on TTYs."""
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        return input(prompt)
-    try:
-        import readline
-        import shutil
-        import termios
-        import tty
-        import codecs
-    except Exception:
-        return input(prompt)
-
-    fd = sys.stdin.fileno()
-    try:
-        original = termios.tcgetattr(fd)
-    except Exception:
-        return input(prompt)
-    prompt_width = len(re.sub(r"\x1b\[[0-9;]*m", "", prompt))
-    line, cursor = "", 0
-    selected, last_matches, menu_hidden = 0, [], False
-    history_index, saved_line = None, ""
-    width, height = shutil.get_terminal_size((100, 24))
-    decoder = codecs.getincrementaldecoder("utf-8")()
-
-    def read_char():
-        while True:
-            raw = os.read(fd, 1)
-            if not raw:
-                return ""
-            char = decoder.decode(raw)
-            if char:
-                return char
-
-    def matches_now():
-        return [] if menu_hidden else slash_command_matches(line)
-
-    def render():
-        nonlocal selected, last_matches
-        matches = matches_now()
-        if matches != last_matches:
-            selected = 0
-        last_matches = matches
-        available = max(1, width - prompt_width - 1)
-        visible, caret = _input_view(line, cursor, available)
-        rows = _menu_rows(matches, selected, width, height)
-        # The cursor is always on the single-row input line. Clear the old menu below it,
-        # draw the current contents, then put the cursor back at the editing position.
-        sys.stdout.write("\r\033[J" + prompt + visible)
-        for row in rows:
-            sys.stdout.write("\r\n" + row)
-        if rows:
-            sys.stdout.write("\033[{}A".format(len(rows)))
-        sys.stdout.write("\r")
-        if prompt_width + caret:
-            sys.stdout.write("\033[{}C".format(prompt_width + caret))
-        sys.stdout.flush()
-
-    def clear_and_finish(text: str):
-        sys.stdout.write("\r\033[J" + prompt + text + "\r\n")
-        sys.stdout.flush()
-
-    def read_escape():
-        import select
-        if not select.select([fd], [], [], 0.08)[0]:
-            return "ESC"
-        first = os.read(fd, 1).decode("ascii", "ignore")
-        if first != "[":
-            return "ESC"
-        sequence = ""
-        while len(sequence) < 4:
-            if not select.select([fd], [], [], 0.08)[0]:
-                break
-            char = os.read(fd, 1).decode("ascii", "ignore")
-            sequence += char
-            if char.isalpha() or char == "~":
-                break
-        return "[" + sequence
-
-    try:
-        tty.setraw(fd)
-        render()
-        while True:
-            char = read_char()
-            if char in ("\r", "\n"):
-                matches = matches_now()
-                completion = choose_slash_completion(line, matches, selected)
-                if completion is not None:
-                    line = completion
-                    cursor = len(line)
-                    menu_hidden = False
-                    render()
-                    continue
-                clear_and_finish(line)
-                if line:
-                    readline.add_history(line)
-                return line
-            if char == "\x03":
-                clear_and_finish("")
-                raise KeyboardInterrupt
-            if char == "\x04":
-                if not line:
-                    clear_and_finish("")
-                    raise EOFError
-                if cursor < len(line):
-                    line = line[:cursor] + line[cursor + 1:]
-            elif char == "\x1b":
-                key = read_escape()
-                matches = matches_now()
-                if key == "ESC":
-                    menu_hidden = bool(matches)
-                elif key == "[A":
-                    if matches:
-                        selected = (selected - 1) % len(matches)
-                    else:
-                        history_index = max(1, (history_index or readline.get_current_history_length() + 1) - 1)
-                        saved_line = line if history_index == readline.get_current_history_length() else saved_line
-                        line = readline.get_history_item(history_index) or ""
-                        cursor = len(line)
-                elif key == "[B":
-                    if matches:
-                        selected = (selected + 1) % len(matches)
-                    elif history_index is not None:
-                        history_index += 1
-                        if history_index > readline.get_current_history_length():
-                            history_index, line = None, saved_line
-                        else:
-                            line = readline.get_history_item(history_index) or ""
-                        cursor = len(line)
-                elif key == "[C":
-                    cursor = min(len(line), cursor + 1)
-                elif key == "[D":
-                    cursor = max(0, cursor - 1)
-                elif key in ("[H", "[1~"):
-                    cursor = 0
-                elif key in ("[F", "[4~"):
-                    cursor = len(line)
-                elif key == "[3~" and cursor < len(line):
-                    line = line[:cursor] + line[cursor + 1:]
-                menu_hidden = False if key != "ESC" else menu_hidden
-            elif char == "\t":
-                matches = matches_now()
-                if matches:
-                    line = matches[selected] + " "
-                    cursor = len(line)
-                    menu_hidden = False
-            elif char in ("\x7f", "\x08"):
-                if cursor:
-                    line = line[:cursor - 1] + line[cursor:]
-                    cursor -= 1
-                menu_hidden = False
-            elif char == "\x01":  # Ctrl-A
-                cursor = 0
-            elif char == "\x05":  # Ctrl-E
-                cursor = len(line)
-            elif char == "\x15":  # Ctrl-U
-                line, cursor = "", 0
-                menu_hidden = False
-            elif char == "\x17":  # Ctrl-W
-                left = line[:cursor].rstrip()
-                cut = len(left.rsplit(" ", 1)[0]) if " " in left else 0
-                line = line[:cut] + line[cursor:]
-                cursor = cut
-                menu_hidden = False
-            elif char.isprintable():
-                line = line[:cursor] + char + line[cursor:]
-                cursor += len(char)
-                history_index = None
-                menu_hidden = False
-            render()
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, original)
-
-
-HELP = """\
-Talk in plain English - the lead AI answers, and asks before the team builds anything.
-  build a todo app with FastAPI and SQLite      why did t2 fail?      add tests for the API
-
-/build <goal>        start the team now (no AI call to decide)
-/status  /runs  /logs [task]  /usage  /export  /undo <task>  /continue  /review  /doctor  /agents  /config
-/project [dir]       show or switch the project folder (/new <dir> for a folder that doesn't exist yet)
-/team                show the active team; /team custom builds a lineup
-/team save|use|list  save, restore, or list named team lineups and per-CLI models
-/lead [agent]        choose the lead AI (plans, reviews, and is who you talk to here)
-/workers             choose which AIs work on tasks
-/model [agent]       set worker model       /lead-model [agent] set lead model separately
-/effort [agent]      set worker reasoning effort
-/lead-effort [agent] set lead reasoning effort separately
-/office [run|path]   open the live team office in your browser (chat starts it for you)
-/models              list every AI's available models           /setup           guided setup of all of it
-/clear               forget the conversation so far
-!<command>           run a shell command in the project folder, e.g. !ls  !git log --oneline
-/exit                quit (or Ctrl-D)
-Type / to open the command menu; use ↑/↓ to choose and Enter to select."""
-
-
-# --------------------------------------------------------------------------- pure helpers
-
-def parse_reply(text: str) -> Tuple[str, Optional[Dict]]:
-    """Split the AI's answer into (visible reply, action or None). The action is the last
-    `ACTION: {...}` line; invalid JSON is ignored (the reply is still shown)."""
-    lines = (text or "").strip().splitlines()
-    action, keep = None, []
-    for line in lines:
-        m = ACTION_RE.match(line)
-        if m:
-            try:
-                obj = json.loads(m.group(1))
-                if isinstance(obj, dict) and obj.get("type") in ("build", "command"):
-                    action = obj
-                    continue
-            except ValueError:
-                pass
-        keep.append(line)
-    reply = "\n".join(keep).strip()
-    reply = re.sub(r"\n?```\s*$", "", reply).strip() if reply.endswith("```") and reply.count("```") % 2 else reply
-    return reply, action
-
-
-def sanitize_command(args: List[str], project: Optional[Path]) -> Tuple[Optional[List[str]], str]:
-    """Validate an AI-proposed command against AI_COMMAND_SCHEMA. Returns (argv or None, reason if refused)."""
-    if not args or not isinstance(args, list):
-        return None, "empty command"
-    args = [str(a) for a in args if str(a).strip()]
-    if args and args[0] == "omnicli":
-        args = args[1:]
-    if not args or args[0] not in AI_COMMAND_SCHEMA:
-        return None, f"'{args[0] if args else ''}' isn't something I can run from chat"
-    cmd, rest = args[0], args[1:]
-    flags, max_pos = AI_COMMAND_SCHEMA[cmd]
-    positionals: List[str] = []
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok.startswith("-"):
-            if tok not in flags:
-                return None, f"the option '{tok}' isn't allowed from chat - type the command yourself if you want it"
-            rule = flags[tok]
-            if rule is not None:
-                if i + 1 >= len(rest) or not re.fullmatch(rule, rest[i + 1]):
-                    return None, f"'{tok}' needs a valid value"
-                i += 1
-        else:
-            positionals.append(tok)
-        i += 1
-    if len(positionals) > max_pos:
-        return None, f"too many arguments for '{cmd}'"
-    if cmd == "config":
-        sub = positionals[0] if positionals else None
-        if sub not in AI_CONFIG_SUBCOMMANDS or (sub != "get" and len(positionals) > 1):
-            return None, "changing settings needs you to type /config set ... yourself"
-    if project is not None and cmd in DIR_COMMANDS:
-        args = args + ["-d", str(project)]
-    return args, ""
-
-
-def summarize_state(project: Optional[Path]) -> str:
-    if project is None:
-        return "No project folder selected yet."
-    state = runs.load_state(project)
-    if not state:
-        return f"{project} has no OmniCLI team run yet."
-    tasks = state.get("tasks") or []
-    done = sum(1 for t in tasks if t.get("status") == "done")
-    lines = [f"Team run goal: {state.get('goal', '')}",
-             f"Phase: {state.get('phase', '?')} · {done}/{len(tasks)} tasks done · lead {state.get('lead', '?')}"]
-    for t in tasks[:20]:
-        note = (t.get("review_note") or "").strip()
-        lines.append(f"- {t.get('id')} [{t.get('status')}] ({t.get('agent_used') or t.get('assignee')}) "
-                     f"{t.get('title', '')}" + (f" - {note[:120]}" if note else ""))
-    final = state.get("final") or {}
-    if final.get("summary"):
-        lines.append(f"Lead's final summary: {str(final['summary'])[:600]}")
-    for issue in (final.get("remaining_issues") or [])[:5]:
-        lines.append(f"Remaining issue: {str(issue)[:200]}")
-    return "\n".join(lines)
-
-
-def build_chat_prompt(message: str, history: List[Tuple[str, str]], project: Optional[Path],
-                      workers_block: str, attachments: Optional[Dict[int, str]] = None) -> str:
-    from omnicli.conductor import list_tree
-
-    convo = "\n".join(f"{'User' if role == 'user' else 'You' if role == 'assistant' else 'OmniCLI'}: {text}"
-                      for role, text in history[-HISTORY_TURNS * 2:]) or "(this is the first message)"
-    tree = list_tree(project, max_entries=80) if project is not None and project.is_dir() else "(no folder)"
-    images = ""
-    if attachments:
-        images = ("\nIMAGES THE USER ATTACHED (open the file to look at it; refer to them as [Image #N]):\n"
-                  + "\n".join(f"[Image #{n}] = {path}" for n, path in sorted(attachments.items())) + "\n"
-                  + "When a build should follow an image, mention it as [Image #N] in the goal - OmniCLI passes "
-                    "the image to the team.\n")
-    return f"""[OmniCLI chat]
-You are OmniCLI's assistant, chatting with the user in their terminal. OmniCLI runs a TEAM of AI
-coding CLIs (listed below) that can build and change code. You yourself are READ-ONLY: never create,
-edit or delete files and never run commands that change anything. You may read files in the project
-folder to answer questions.
-
-CURRENT PROJECT FOLDER: {project or "(none - ask what to build or where)"}
-{summarize_state(project)}
-
-FILES:
-{tree}
-
-TEAM (AI CLIs that are ready):
-{workers_block}
-{images}
-WHAT YOU CAN DO
-1. Answer and discuss. For a research request, investigate the relevant project files and accessible primary
-   sources. Cite the file or document supporting important claims. Say which details are inferred or unverified.
-   For a quick factual question, answer directly.
-2. Start the team building - when the user asks to create, build, add, change or fix code, reply with
-   one short sentence about what you'll have the team do, then on the LAST line:
-   ACTION: {{"type": "build", "goal": "<precise, self-contained goal: what to build or change, language/framework, tests>", "dir": "<folder, or empty to use the current project>"}}
-   For a change to an existing project, write the goal as a change ("In the existing todo app, add ...").
-   For a brand-new project with no current folder, suggest a short folder name in "dir" (e.g. "todo-app").
-3. Run an OmniCLI command for them - last line:
-   ACTION: {{"type": "command", "args": ["status"]}}
-   Allowed (no other options): status, runs [--all], usage [--by agent|kind|run|day] [--days N],
-   logs [TASK] [--tail N], export [--format md|json|html], doctor, agents, config list|get KEY,
-   undo TASK, continue, resume [REF], review [focus text]. The user confirms undo/continue/resume/review.
-Use at most ONE ACTION line, only when the user clearly wants that. Otherwise just answer.
-
-CONVERSATION SO FAR:
-{convo}
-
-User: {message}
-"""
-
-
-def _slug(text: str) -> str:
-    stop = {"a", "an", "the", "with", "and", "for", "to", "of", "in", "on", "build", "create", "make", "me",
-            "please", "app", "using"}
-    words = [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in stop][:4]
-    return "-".join(words) or "project"
-
-
-# --------------------------------------------------------------------------- spinner
-
-class _Spinner:
-    def __init__(self, label: str, enabled: bool):
-        self.label, self.enabled = label, enabled
-        self._stop = threading.Event()
-        self._t: Optional[threading.Thread] = None
-
-    def __enter__(self):
-        if self.enabled:
-            self._t = threading.Thread(target=self._spin, daemon=True)
-            self._t.start()
-        return self
-
-    def _spin(self):
-        frames, start, i = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", time.time(), 0
-        while not self._stop.wait(0.12):
-            sys.stdout.write(f"\r{c_dim(frames[i % len(frames)] + ' ' + self.label + f' {int(time.time() - start)}s')}")
-            sys.stdout.flush()
-            i += 1
-
-    def __exit__(self, *exc):
-        self._stop.set()
-        if self._t:
-            self._t.join()
-            sys.stdout.write("\r\x1b[2K")
-            sys.stdout.flush()
-        return False
-
-
-# --------------------------------------------------------------------------- session
 
 class ChatSession:
+    """Interactive chatbot session backed by a read-only lead AI and local slash commands."""
+
     def __init__(self, project: Optional[Path] = None, lead: Optional[str] = None,
                  input_fn: Callable[[str], str] = input, out: Callable[[str], None] = print,
                  specs: Optional[Dict] = None, health: Optional[Dict] = None,
@@ -619,20 +115,19 @@ class ChatSession:
         self.attachments: Dict[int, str] = {}   # [Image #N] -> stored copy of the image
         self.last_answerer: Optional[str] = None
         self._office_servers = []
-        self.office_mode = office_mode   # "on" = start the live office + show its link, "open" = also open it
+        self.office_mode = office_mode
         self.office_url: Optional[str] = None
         self.requested_lead = lead
         self.lead: Optional[str] = None
         self.ready: List[str] = []
         self.down: Dict[str, str] = {}
 
-    # ---------------------------------------------------------- plumbing
     @staticmethod
     def _default_run_cli(argv: List[str]) -> int:
         from omnicli import cli
         try:
             return int(cli.main(["--no-banner"] + argv) or 0)
-        except SystemExit as ex:  # argparse errors / --help
+        except SystemExit as ex:
             return int(ex.code or 0) if isinstance(ex.code, int) else 1
 
     @staticmethod
@@ -649,6 +144,7 @@ class ChatSession:
         return ans in ("y", "yes") or (default_yes and ans == "")
 
     def select_lead(self) -> bool:
+        """Select a ready lead agent honoring preferences and cached health."""
         if self._health is None:
             self.out(c_dim("Checking which AIs are ready..."))
             self._health = self.ag.check_health(self.specs)
@@ -671,8 +167,8 @@ class ChatSession:
         return "\n".join(f"- {w}: {self.specs[w].get('name', w)} - {self.specs[w].get('strengths', '')}"
                          for w in self.ready) or "(none ready)"
 
-    # ---------------------------------------------------------- AI
     def ask_ai(self, message: str, images: Optional[List[str]] = None) -> Tuple[Optional[str], Optional[Dict]]:
+        """Query the lead AI in read-only mode with automatic healthy fallback."""
         images = list(images or [])
         prompt = build_chat_prompt(message, self.history, self.project, self._workers_block(), self.attachments)
         cwd = str(self.project) if self.project is not None and self.project.is_dir() else str(Path.cwd())
@@ -713,10 +209,8 @@ class ChatSession:
                 self.out(c_dim(f"Asking {nxt} instead..."))
         return None, None
 
-    # ---------------------------------------------------------- images
     def take_images(self, line: str) -> Tuple[str, List[str]]:
-        """Replace dropped image paths with [Image #N]; keep a safe copy of each (macOS deletes
-        screenshot temp files quickly). Returns (text to show/send, stored image paths)."""
+        """Replace dropped image paths with [Image #N] and retain private copies."""
         import shutil
         hits = find_image_paths(line)
         if not hits:
@@ -748,7 +242,6 @@ class ChatSession:
                 if int(n) in self.attachments]
 
     def _redraw_input(self, raw: str, shown: str) -> None:
-        """Replace the long pasted path the terminal echoed with the short [Image #N] form."""
         if not self.interactive:
             return
         import shutil as _sh
@@ -758,15 +251,15 @@ class ChatSession:
         sys.stdout.flush()
         self.out(c_green(c_bold("you › ")) + shown)
 
-    # ---------------------------------------------------------- actions
     def run_command(self, argv: List[str]) -> int:
+        """Execute a validated `omnicli` subcommand and record in chat history."""
         self.out(c_dim("$ omnicli " + " ".join(shlex.quote(a) for a in argv)))
         rc = self.run_cli(argv)
         self.history.append(("system", f"ran `omnicli {' '.join(argv)}` (exit {rc})"))
         return rc
 
     def resolve_build_dir(self, dir_hint: str) -> Path:
-        """Where a build goes. New projects started from your home folder go under ~/omnicli-projects."""
+        """Resolve destination project directory for a proposed team build."""
         home = Path.home().resolve()
         base = home / "omnicli-projects" if Path.cwd().resolve() == home else Path.cwd().resolve()
         hint = (dir_hint or "").strip()
@@ -780,6 +273,7 @@ class ChatSession:
         return (base / p).resolve()
 
     def start_build(self, goal: str, dir_hint: str = "", images: Optional[List[str]] = None) -> int:
+        """Prompt user confirmation and launch a `Conductor` team run."""
         goal = (goal or "").strip()
         if not goal:
             self.out(f"{BADGE_WARN} Tell me what to build, e.g. /build a todo app with FastAPI and tests")
@@ -792,7 +286,9 @@ class ChatSession:
             Path("/bin"), Path("/sbin"), Path("/var"), Path("/private/var"),
             paths.omni_home().resolve(), home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube",
         }
-        if real_target in blocked_targets or any(c in real_target.parents for c in (home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", paths.omni_home().resolve())):
+        if real_target in blocked_targets or any(
+            c in real_target.parents for c in (home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", paths.omni_home().resolve())
+        ):
             self.out(f"{BADGE_FAILED} I won't build directly in sensitive folder {target}. Pick a project folder with /new <dir>.")
             return 1
         state = runs.load_state(target)
@@ -838,6 +334,7 @@ class ChatSession:
         return rc
 
     def do_action(self, action: Dict, user_request: str = "") -> None:
+        """Execute a validated build or read-only command action emitted by the assistant."""
         if action.get("type") == "build":
             goal = str(action.get("goal") or "").strip()
             if user_request and user_request.strip() != goal:
@@ -855,8 +352,8 @@ class ChatSession:
                 return
             self.run_command(argv)
 
-    # ---------------------------------------------------------- input handling
     def set_project(self, arg: str, must_exist: bool) -> None:
+        """Show or switch the active chat project directory."""
         if not arg:
             self.out(f"Project: {self.project or '(none)'}")
             self.out(c_dim("  " + summarize_state(self.project).replace("\n", "\n  ")))
@@ -912,6 +409,7 @@ class ChatSession:
         return True
 
     def slash(self, rest: str) -> bool:
+        """Handle local or passthrough `/command` invocations."""
         try:
             parts = shlex.split(rest)
         except ValueError:
@@ -954,8 +452,7 @@ class ChatSession:
         return True
 
     def start_live_office(self) -> None:
-        """Start the chat's own office server. It follows self.project, so whatever project the chat
-        works on (including a run it starts later) shows up live; before any run it shows the team at rest."""
+        """Start the chat's live office web server following `self.project`."""
         from omnicli.commands import office
         try:
             server, url = office.start_preferred(lambda: self.project, fallback=self._office_idle)
@@ -982,6 +479,7 @@ class ChatSession:
             return False
 
     def stop_live_office(self) -> None:
+        """Shut down all background office HTTP servers started by this session."""
         for server in self._office_servers:
             try:
                 server.shutdown()
@@ -992,10 +490,10 @@ class ChatSession:
         self.office_url = None
 
     def open_office(self, args: List[str]) -> None:
+        """Open the live team office dashboard for the active or requested run."""
         from omnicli.commands import office
 
         if not args and self.office_url:
-            # the chat's own office already follows this project: just show it
             if self._open_in_browser(self.office_url):
                 self.out(f"{BADGE_INFO} Live office opened: {self.office_url}  (chat remains available here)")
             else:
@@ -1032,8 +530,8 @@ class ChatSession:
             self.out(f"{BADGE_INFO} Live office is running at {url}; open that link in your browser.  "
                      "(chat remains available here)")
 
-    # ---------------------------------------------------------- team choices
     def team_command(self, cmd: str, args: List[str]) -> None:
+        """Dispatch `/team`, `/setup`, `/lead`, `/workers`, `/model`, and `/effort` commands."""
         from omnicli.commands import models_cmd as mc
         from omnicli.picker import CANCEL, choose_one
         if self.lead is None or not self.ready:
@@ -1110,7 +608,6 @@ class ChatSession:
         if cmd == "workers":
             mc.pick_workers(self.specs, ready, self.input_fn, self.out)
             return
-        # model / lead-model / effort: which agent?
         name = args[0] if args else None
         if name is None:
             key = "model_args" if cmd in ("model", "lead-model") else "effort_args"
@@ -1143,8 +640,8 @@ class ChatSession:
                            setting_key="lead_effort" if lead_effort else "effort",
                            role_label="lead planning and review" if lead_effort else "worker tasks")
 
-    # ---------------------------------------------------------- loop
     def welcome(self) -> None:
+        """Print startup banner showing active lead, project, and office URL."""
         state_line = ""
         if self.project is not None:
             st = runs.load_state(self.project)
@@ -1162,6 +659,7 @@ class ChatSession:
         self.out(c_dim("Type / for command suggestions · arrow keys choose · !cmd runs a shell command · /exit or Ctrl-D to quit\n"))
 
     def loop(self) -> int:
+        """Run the interactive chat REPL until EOF or `/exit`."""
         _enable_history()
         self.select_lead()
         if self.office_mode in ("on", "open"):
@@ -1190,54 +688,8 @@ class ChatSession:
         return 0
 
 
-def _enable_history() -> None:
-    try:
-        import atexit
-        import readline
-        home = security.ensure_private_dir(paths.omni_home(), mode=0o700)
-        hist = home / "chat_history"
-        if hist.exists() and not os.path.islink(str(hist)):
-            try:
-                os.chmod(str(hist), 0o600)
-            except OSError:
-                pass
-        try:
-            readline.read_history_file(str(hist))
-        except Exception:
-            pass
-        readline.set_history_length(1000)
-        readline.set_completer(_readline_command_completer)
-        readline.set_completer_delims(" \t\n")
-        if "libedit" in (readline.__doc__ or "").lower():
-            readline.parse_and_bind("bind ^I rl_complete")
-        else:
-            readline.parse_and_bind("tab: complete")
-        atexit.register(lambda: _save_history(readline, hist))
-    except Exception:
-        pass
-
-
-def _save_history(readline, hist: Path) -> None:
-    try:
-        if os.path.islink(str(hist)):
-            return
-        readline.write_history_file(str(hist))
-        os.chmod(str(hist), 0o600)
-    except Exception:
-        pass
-
-
-def default_project(cwd: Optional[Path] = None) -> Optional[Path]:
-    """The folder you launched from - unless that's your home or / (then: none yet)."""
-    cwd = (cwd or Path.cwd()).resolve()
-    if cwd in (Path.home().resolve(), Path("/").resolve()):
-        return None
-    return cwd
-
-
-# --------------------------------------------------------------------------- CLI
-
 def add_parser(subparsers) -> None:
+    """Register the `chat` CLI subparser."""
     p = subparsers.add_parser("chat", help="Talk to OmniCLI like a chatbot (also: just run `omnicli`)")
     p.add_argument("-d", "--dir", help="Project folder (default: the current folder unless it's your home)")
     p.add_argument("--lead", help="Which AI to talk to (default: your `lead` setting, else the best ready one)")
@@ -1247,6 +699,7 @@ def add_parser(subparsers) -> None:
 
 
 def run(args) -> int:
+    """CLI handler for `omnicli chat`."""
     project = None
     if getattr(args, "dir", None):
         project = Path(args.dir).expanduser().resolve()

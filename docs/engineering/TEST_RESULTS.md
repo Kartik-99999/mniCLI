@@ -73,3 +73,24 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`systems_concurrency_engineer`:** **PASS** (verified per-`Popen` `_proc_lock` reap/killpg serialization, `_unregister_once()` ordering, shared self-pipe `CancelToken` wakeup without byte stealing, `dag.py`/`engine.py` exception unwind & `{prev}` disambiguation, `storage.py` `flock` + corruption quarantine, and `cli.py` Python 3.9 TOML fallback).
 - **`independent_reviewer`:** **PASS** (verified zero remaining blockers across all M2 files and strict Python 3.9 stdlib-only compliance).
+
+---
+
+## M3 — Clean Modular Architecture (`conductor_*.py`, `commands/_*.py`, `tests/test_modular_architecture.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M3-Edit)
+
+- **Command:** `/Library/Developer/CommandLineTools/usr/bin/python3 -m compileall -q omnicli tests && PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 592 tests in 59.918s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `542` baseline tests + `27` M1 tests (`tests/test_security.py`) + `17` M2 tests (`tests/test_runtime.py`) + `6` M3 modular facade/lazy-import regression tests (`tests/test_modular_architecture.py`).
+
+### 2. Targeted Syntax & Inner-Sandbox Checks (Post-Final-M3-Edit)
+
+- **Targeted M3 Suite:** `tests.test_modular_architecture` -> `Ran 6 tests in 0.065s` -> **`OK`** inside standard sandbox.
+- **AST Python 3.9 Hygiene Check:** Verified zero `Match` / Python 3.10+ AST constructs across all files in `omnicli/`.
+
+### 3. Independent Review Gates
+
+- **`python_architect`:** **PASS** (verified strict acyclic dependency DAGs across all 6 refactored module groups, full `__all__` facade parity, Python 3.9.6 stdlib-only compliance, lazy CLI startup imports, and `mock.patch` delegation contracts).
+- **`independent_reviewer`:** Static review **PASS** (confirmed all M1/M2 security/reliability guards preserved across extracted submodules; identified 4 minor non-blocking facade/edge-case improvements — `doctor._hook` full facade parity, `runs` in `status.__all__`, `human` `--add-dir` `specs.get` guard in `conductor_tasks.py`, and expanded `tests/test_modular_architecture.py` coverage — all 4 fixed and re-verified across the full 592-test host run).
