@@ -47,6 +47,7 @@ class TestRepositoryCiChecks(unittest.TestCase):
             "packaging:",
             "benchmark-smoke:",
             "ubuntu-latest",
+            "ubuntu-24.04",
             "macos-latest",
             '"3.9"',
             '"3.10"',
@@ -55,13 +56,22 @@ class TestRepositoryCiChecks(unittest.TestCase):
             '"3.13"',
             "bubblewrap",
             "persist-credentials: false",
-            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-            "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
-            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
         ):
             self.assertIn(needle, ci_text)
         sec_text = (wf_dir / "security.yml").read_text(encoding="utf-8")
-        for needle in ("schedule:", "security-and-evals:", "ubuntu-latest", "macos-latest", "eval --simulate-routing --no-save --json"):
+        for needle in (
+            "schedule:",
+            "security-and-evals:",
+            "ubuntu-latest",
+            "ubuntu-24.04",
+            "macos-latest",
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+            "eval --simulate-routing --no-save --json",
+        ):
             self.assertIn(needle, sec_text)
 
     def test_py39_toml_fallback_parses_pyproject_multiline_and_quoted_keys(self):
