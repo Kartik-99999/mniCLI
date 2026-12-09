@@ -4,25 +4,22 @@ This file records verified checkpoints, environment caveats, open risks, and nex
 
 ---
 
-## Latest Checkpoint: M8 — Packaging, Documentation, Branding & UX Polish (DONE -> Committing & Pushing; Starting M9)
+## Latest Checkpoint: M9 — Independent Final Engineering Audit & Sign-Off (COMPLETED -> Pushed to `engineering/production-grade-transformation`)
 
-- **Branch:** `engineering/production-grade-transformation` (M0 `91a9089`, M1 `80b6aec`, M2 `2964c0a`, M3 `0a6befb`, M4 `20de82c`, M5 `5f36b6e`, M6 `5d88a8a`, M7 `aa5111d` on remote; M8 committing now)
-- **Working Copy Notes:** `.omnicli/` is gitignored; untracked `.omnicli/HANDOFF.md` remains untouched locally and ignored by git. No public PyPI uploads or GitHub releases created (requires explicit user authorization).
+- **Branch:** `engineering/production-grade-transformation` (M0 `91a9089`, M1 `80b6aec`, M2 `2964c0a`, M3 `0a6befb`, M4 `20de82c`, M5 `5f36b6e`, M6 `5d88a8a`, M7 `aa5111d`, M8 `c483c5c`, plus M9 final sign-off commit on top of `c483c5c`)
+- **Working Copy Notes:** `.omnicli/` is gitignored; untracked `.omnicli/HANDOFF.md` remains untouched locally. No public PyPI uploads, Git tags, or merges into `main` were performed (requires explicit user authorization).
 
 ### Environment & Tooling Caveats Discovered (macOS arm64 Host)
-1. Standard agent terminal sandbox blocks `/var/db/xcode_select_link` (breaking `/usr/bin/git` and `/usr/bin/python3` shims), TCP port binding (`office`/`chat` tests), nested `sandbox-exec` (`sandbox_apply: Operation not permitted`), and outbound network access. Also `os.waitid` lacks `WNOWAIT` in macOS Python 3.9 (`runtime_proc.py` handles `_HAS_WAITID` across macOS and Linux cleanly).
+1. Standard agent terminal sandbox blocks `/var/db/xcode_select_link` (breaking `/usr/bin/git` and `/usr/bin/python3` shims), TCP port binding (`office`/`chat`/`security` tests), nested `sandbox-exec` (`sandbox_apply: Operation not permitted`), and outbound network access. Also `os.waitid` lacks `WNOWAIT` in macOS Python 3.9 (`runtime_proc.py` handles `_HAS_WAITID` across macOS and Linux cleanly).
 2. Inside the standard sandbox, always prepend `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools` and use `/Library/Developer/CommandLineTools/usr/bin/python3` (`Python 3.9.6`) and `/Library/Developer/CommandLineTools/usr/bin/git` (`Git 2.50.1`).
-3. Reserve unsandboxed execution (`BypassSandbox: true`) strictly for full host `unittest` runs (verifying real `sandbox-exec` + TCP socket tests) and `git push` / `git fetch`.
+3. Reserve unsandboxed execution (`BypassSandbox: true`) strictly for full host `unittest` / coverage runs (verifying real `sandbox-exec` + TCP socket tests) and `git push` / `git fetch`.
 
-### Verified Snapshot (Post-M8)
-- Unsandboxed host test run: `PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v` -> **652 tests passed (`69.597s`, OK)**.
-- Static hygiene & dist validation: `scripts/ci_checks.py` -> **`[PASS]`**; legacy `setuptools 58.0.4` `--no-build-isolation` wheel (`omnicli-2.0.0-py3-none-any.whl`) & `sdist` (`omnicli-2.0.0.tar.gz`) + isolated venv `--check-dist` -> **`[PASS]`**.
-- Review gates: `ux_frontend_specialist` (`5c91209c`) + `independent_reviewer` (`45863a30`) -> **VERDICT: PASS**.
-- Known CI/external verification note: Remote GitHub Actions execution across `ubuntu-latest` / `macos-latest` (`Python 3.9–3.13`) and live external AI CLI invocations have not been executed here (host suite runs offline fake agents on macOS arm64 Python 3.9.6).
-- Remaining queued work: **M9 — Final Independent Engineering Audit & Sign-Off**.
-
-### Next Immediate Actions (M9 Execution Sequence)
-1. Re-inspect complete `main..HEAD` state (`security.py`, `safecmd.py`, `runtime_proc.py`, `dag.py`, `storage.py`, `conductor*.py`, `evals.py`, `scripts/*.py`, `.github/workflows/*.yml`, packaging, docs).
-2. Run parallel final sign-off reviews via `security_engineer`, `qa_engineer`, and `independent_reviewer`.
-3. Execute full post-final-edit unsandboxed host test suite, `scripts/measure_coverage.py --critical-only`, `scripts/benchmark.py --runs 8 --json`, `scripts/ci_checks.py`, and packaging wheel/sdist/venv smoke checks.
-4. Finalize comparative final audit report (`8.3/10` -> verified post-M9 evidence-based rating, disclosing all remaining limitations honestly), update all `docs/engineering/*`, mark all `update_steps` `done`, commit & push final M9 checkpoint.
+### Verified Snapshot (Post-M9 Final Sign-Off)
+- **Standalone Host Test Suite:** `Ran 656 tests in 66.878s` -> **`OK`** (`0` failures, `0` errors, `0` skipped).
+- **Traced Coverage Run:** `scripts/measure_coverage.py --json` -> **`656` tests (`ok=True`, `F=0`, `E=0`, `S=0`)**, **Critical Modules (`18`): `90.5%`** (`6,085/6,725`), **Overall: `85.8%`** (`14,501/16,896`), `--check-coverage --min-critical 85.0` -> **`[PASS]`**.
+- **Static Hygiene, Benchmark & Packaging:** `scripts/ci_checks.py` -> **`[PASS]`**; `scripts/benchmark.py --runs 3 --json` -> `--check-bench` **`[PASS]`** (`26.43 ms` median cold start on 3 runs; `25.22 ms` median on 8 runs); legacy `setuptools 58.0.4` `--no-build-isolation` `omnicli-2.0.0` wheel + `sdist` + isolated venv `--check-dist` -> **`[PASS]`** (`omnicli v2.0.0`, `eval --simulate-routing --no-save --json`: `5/5` evidence scenarios).
+- **Review Gates:** `qa_engineer` (`9a16c08c` on `c483c5c`) **PASS**, `security_engineer` (`149c1769` on `c483c5c`) **PASS**, `independent_reviewer` (`d89cd656` on final M9 fixes) **PASS (`9.5 / 10`)**.
+- **Disclosed Limitations & Next Operator Actions:**
+  1. Monitor live GitHub Actions workflow execution on `engineering/production-grade-transformation` (`ubuntu-latest` AppArmor+`bwrap` + `macos-latest` across Python `3.9–3.13`).
+  2. When ready to publish or merge, review PR diff against `main`, create annotated tag/release, and publish to PyPI only with explicit maintainer approval.
+  3. Optional minor future housekeeping: unused `import tempfile` in `omnicli/commands/_doctor_checks.py:14`, minor `stdout` notices in non-exception usage paths (`usage.py:130`, `profiles.py:46`), native Windows non-support without WSL2, and intentionally allowlisted operator `shell=True` prompts in `chat.py`/`visual.py`.

@@ -210,8 +210,8 @@ class ChatSession:
         return None, None
 
     def take_images(self, line: str) -> Tuple[str, List[str]]:
-        """Replace dropped image paths with [Image #N] and retain private copies."""
-        import shutil
+        """Replace dropped image paths with [Image #N] and retain private copies atomically at 0o600."""
+        import tempfile
         hits = find_image_paths(line)
         if not hits:
             return line, []
@@ -219,15 +219,41 @@ class ChatSession:
         parts, stored, last = [], [], 0
         for start, end, src in hits:
             n = len(self.attachments) + 1
-            dest = store / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{n}{Path(src).suffix.lower()}"
+            src_p = Path(src)
+            if src_p.is_symlink():
+                self.out(c_yellow(f"Skipped symlinked image path: {src}"))
+                parts.append(line[last:end])
+                last = end
+                continue
+            dest = store / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{n}{src_p.suffix.lower()}"
+            if dest.is_symlink():
+                self.out(c_yellow(f"Refusing symlinked attachment destination: {dest}"))
+                parts.append(line[last:end])
+                last = end
+                continue
             try:
-                shutil.copy2(src, dest)
+                src_fd = os.open(str(src_p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(src_fd, "rb") as s_fh:
+                    raw_bytes = s_fh.read()
+                fd, tmp_name = tempfile.mkstemp(prefix=".img.", dir=str(store))
                 try:
-                    os.chmod(str(dest), 0o600)
-                except OSError:
-                    pass
-            except OSError:
-                dest = Path(src)
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(raw_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_name, str(dest))
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            except (OSError, security.SecurityError) as ex:
+                self.out(c_yellow(f"Could not attach image {src}: {ex}"))
+                parts.append(line[last:end])
+                last = end
+                continue
             self.attachments[n] = str(dest)
             stored.append(str(dest))
             parts += [line[last:start], f"[Image #{n}]"]
@@ -311,7 +337,9 @@ class ChatSession:
         if state and not resume:
             backup = target / ".omnicli" / "team" / f"state.prev-{datetime.datetime.now():%Y%m%d-%H%M%S}.json"
             try:
-                (target / ".omnicli" / "team" / "state.json").replace(backup)
+                state_src = target / ".omnicli" / "team" / "state.json"
+                if not security.has_symlink_component(backup, root=target) and not state_src.is_symlink():
+                    state_src.replace(backup)
             except Exception:
                 pass
         from omnicli.teamopts import build_team_config

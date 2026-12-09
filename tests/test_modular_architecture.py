@@ -90,7 +90,8 @@ class TestModularFacades(unittest.TestCase):
             "import omnicli.commands.logs; import omnicli.commands.export; "
             "assert 'omnicli.conductor' not in sys.modules"
         )
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        proc = subprocess.run([sys.executable, "-c", code], cwd=repo_root, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 

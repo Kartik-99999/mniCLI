@@ -33,7 +33,7 @@ jobs:
           python-version: "3.9"
 
       - name: Bytecode compile all Python sources
-        run: python -m compileall -q -f omnicli tests scripts bin
+        run: python -m compileall -q -f omnicli tests scripts bin setup.py
 
       - name: Run AST Py3.9 compat, zero-deps, secret/flag, and workflow audit
         run: python scripts/ci_checks.py
@@ -152,13 +152,19 @@ jobs:
           trap 'rm -rf "$SMOKE_HOME"' EXIT
           export OMNICLI_HOME="$SMOKE_HOME"
 
+          EXPECTED_VER="$("$RUNNER_TEMP/venv-wheel/bin/python" -c "import omnicli; print(f'omnicli v{omnicli.__version__}')")"
+
           VER="$("$RUNNER_TEMP/venv-wheel/bin/omnicli" --version)"
           echo "omnicli --version -> $VER"
-          test "$VER" = "omnicli v2.0.0"
+          test "$VER" = "$EXPECTED_VER"
 
           CVER="$("$RUNNER_TEMP/venv-wheel/bin/cliconnect" --version)"
           echo "cliconnect --version -> $CVER"
-          test "$CVER" = "omnicli v2.0.0"
+          test "$CVER" = "$EXPECTED_VER"
+
+          MVER="$("$RUNNER_TEMP/venv-wheel/bin/python" -m omnicli --version)"
+          echo "python -m omnicli --version -> $MVER"
+          test "$MVER" = "$EXPECTED_VER"
 
           "$RUNNER_TEMP/venv-wheel/bin/omnicli" eval --simulate-routing --no-save --json > "$RUNNER_TEMP/eval_sim.json"
           python - <<'PY' "$RUNNER_TEMP/eval_sim.json" "$SMOKE_HOME"
@@ -175,7 +181,7 @@ jobs:
           "$RUNNER_TEMP/venv-sdist/bin/python" -m pip install "pip>=23,<26"
           "$RUNNER_TEMP/venv-sdist/bin/python" -m pip install --no-deps dist/omnicli-*.tar.gz
           SVER="$("$RUNNER_TEMP/venv-sdist/bin/omnicli" --version)"
-          test "$SVER" = "omnicli v2.0.0"
+          test "$SVER" = "$EXPECTED_VER"
           "$RUNNER_TEMP/venv-sdist/bin/python" -c "from omnicli.commands import office; assert 'OmniCLI Office' in office.OFFICE_HTML and 'script-src' in office.OFFICE_CSP"
 
       - name: Generate and verify SHA256 artifact checksums

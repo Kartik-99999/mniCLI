@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -12,6 +14,11 @@ import tempfile
 import unittest
 from unittest import mock
 import zipfile
+
+if "OMNICLI_HOME" not in os.environ:
+    _CI_TEST_HOME = tempfile.mkdtemp(prefix="omnicli-ci-env-")
+    os.environ["OMNICLI_HOME"] = _CI_TEST_HOME
+    atexit.register(shutil.rmtree, _CI_TEST_HOME, True)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from omnicli import paths
+from omnicli import paths, security
 
 
 def synthesize(output_dir: Optional[str] = None):
@@ -20,7 +20,6 @@ def synthesize(output_dir: Optional[str] = None):
     runs_dir = Path(env_run_dir).expanduser() if env_run_dir else (paths.omni_home() / "runs")
 
     def read_run(name: str) -> str:
-        from omnicli import security
         try:
             f = security.resolve_within(runs_dir, f"{name}.stdout", reject_symlinks=True)
             text, _trunc, _total = security.safe_read_text(f, max_bytes=2_000_000, reject_symlinks=True, allow_missing=True)
@@ -78,8 +77,14 @@ def synthesize(output_dir: Optional[str] = None):
         "*Diagnostics only - this recipe does not make the agents work together. Use `omnicli team \"<goal>\"` for that.*",
     ]
 
-    report_content = "\n".join(report_lines)
-    (target_dir / "AI_TRIO_REPORT.md").write_text(report_content, encoding="utf-8")
+    report_content = security.redact_secrets("\n".join(report_lines), redact_paths=False, redact_emails=False)
+    security.atomic_write_text(
+        target_dir / "AI_TRIO_REPORT.md",
+        report_content,
+        mode=0o600,
+        private_parent=False,
+        root=target_dir,
+    )
 
     manifest = {
         "orchestration": {
@@ -109,7 +114,14 @@ def synthesize(output_dir: Optional[str] = None):
         },
     }
 
-    (target_dir / "agent_ensemble_config.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    safe_manifest = security.redact_structure(manifest, redact_paths=False, redact_emails=False)
+    security.atomic_write_json(
+        target_dir / "agent_ensemble_config.json",
+        safe_manifest,
+        mode=0o600,
+        private_parent=False,
+        root=target_dir,
+    )
     print(f"✓ AI Trio artifacts generated successfully in {target_dir}")
 
 

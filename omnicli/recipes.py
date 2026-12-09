@@ -204,7 +204,8 @@ class RecipeManager:
         # Scan user custom recipes
         for file in self.user_dir.glob("*.json"):
             try:
-                data = json.loads(file.read_text(encoding="utf-8"))
+                text, _t, _s = security.safe_read_text(file, max_bytes=1_000_000, root=self.user_dir, reject_symlinks=True)
+                data = json.loads(text)
                 recipes.append({
                     "name": file.stem,
                     "type": "custom",

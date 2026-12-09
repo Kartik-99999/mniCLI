@@ -250,10 +250,11 @@ def file_problems(path: Optional[Path] = None) -> List[str]:
     if not path.exists():
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "null")
+        text, _t, _s = security.safe_read_text(path, max_bytes=512_000, reject_symlinks=True, allow_missing=False)
+        data = json.loads(text or "null")
     except ValueError as ex:
         return [f"not valid JSON ({ex}); OmniCLI is ignoring the whole file and using defaults"]
-    except OSError as ex:
+    except (OSError, security.SecurityError) as ex:
         return [f"cannot read it ({ex})"]
     if not isinstance(data, dict):
         return ["must be a JSON object like {\"jobs\": 3}; OmniCLI is ignoring it and using defaults"]
@@ -273,8 +274,9 @@ def _unreadable(path: Path) -> Optional[str]:
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "null")
-    except (ValueError, OSError) as ex:
+        text, _t, _s = security.safe_read_text(path, max_bytes=512_000, reject_symlinks=True, allow_missing=False)
+        data = json.loads(text or "null")
+    except (ValueError, OSError, security.SecurityError) as ex:
         return f"{path} is not valid JSON ({ex})"
     if not isinstance(data, dict):
         return f"{path} is not a JSON object"
@@ -574,8 +576,9 @@ def _existing_problem(path: Path) -> Optional[str]:
         probs = file_problems(path)
         return "; ".join(probs) if probs else None
     try:
-        data = json.loads(path.read_text(encoding="utf-8") or "null")
-    except (ValueError, OSError) as ex:
+        text, _t, _s = security.safe_read_text(path, max_bytes=512_000, reject_symlinks=True, allow_missing=False)
+        data = json.loads(text or "null")
+    except (ValueError, OSError, security.SecurityError) as ex:
         return f"not valid JSON ({ex}); OmniCLI ignores it"
     if not isinstance(data, dict):
         return "must be a JSON object; OmniCLI ignores it"

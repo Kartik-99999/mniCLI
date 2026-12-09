@@ -17,6 +17,7 @@ counts in a common format, so they are always printed with a "~" prefix.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -83,9 +84,19 @@ def add_parser(subparsers) -> None:
 
 # --------------------------------------------------------------------------- helpers
 
+def _finite_float(val, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def human_duration(seconds: float) -> str:
     """42s, 3m12s, 1h04m."""
-    s = int(round(float(seconds or 0)))
+    s = int(round(_finite_float(seconds, 0.0)))
     if s < 60:
         return f"{s}s"
     if s < 3600:
@@ -94,7 +105,7 @@ def human_duration(seconds: float) -> str:
 
 
 def _tok(n: int) -> str:
-    return f"~{int(n or 0):,}"
+    return f"~{int(_finite_float(n, 0.0)):,}"
 
 
 def _pct(failed: int, calls: int) -> float:
@@ -102,11 +113,11 @@ def _pct(failed: int, calls: int) -> float:
 
 
 def _local_day(ts: float) -> str:
-    return time.strftime("%Y-%m-%d", time.localtime(float(ts or 0)))
+    return time.strftime("%Y-%m-%d", time.localtime(_finite_float(ts, 0.0)))
 
 
 def _fmt_ts(ts: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(_finite_float(ts, 0.0)))
 
 
 def _short_path(p: str) -> str:
@@ -224,7 +235,7 @@ def build_report(entries: List[Dict], by: str) -> Tuple[Dict[str, Dict], Dict]:
 
     totals: Dict = {f: sum(g[f] for g in groups.values())
                     for f in ("calls", "ok", "failed", "est_tokens_in", "est_tokens_out")}
-    totals["seconds"] = round(sum((float(e.get("duration_sec", 0) or 0) for e in entries), 0.0), 2)
+    totals["seconds"] = round(sum((_finite_float(e.get("duration_sec"), 0.0) for e in entries), 0.0), 2)
     totals["timed_out"] = sum(1 for e in entries if e.get("timed_out"))
     totals["failure_rate"] = _pct(totals["failed"], totals["calls"])
 
@@ -371,7 +382,7 @@ def handler(args) -> int:
     entries = ledger.read(since=since, agent=agent, run_dir=run_dir)
     window.update(agent=agent, run_dir=run_dir, run_name=run_name)
     if window["since"] == 0.0 and entries:
-        window["first_call"] = min(float(e.get("ts", 0) or 0) for e in entries)
+        window["first_call"] = min(_finite_float(e.get("ts"), 0.0) for e in entries)
     groups, totals = build_report(entries, by)
     native = collect_native(as_json=as_json) if getattr(args, "native", False) else None
 
@@ -380,7 +391,7 @@ def handler(args) -> int:
         doc["quota_resets"] = ledger.active_quota_resets()
         if native is not None:
             doc["native"] = native
-        print(json.dumps(doc, indent=2, ensure_ascii=False))
+        print(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
 
     filters = []
@@ -448,7 +459,7 @@ def handler(args) -> int:
         now = time.time()
         parts = []
         for name, info in sorted(resets.items()):
-            reset_at = float(info.get("reset_at", 0) or 0)
+            reset_at = _finite_float(info.get("reset_at"), 0.0)
             parts.append("{} at {} (in {})".format(name, _fmt_ts(reset_at), human_duration(reset_at - now)))
         print(f"{c_bold('Usage caps:')} {c_yellow('; '.join(parts))}")
     print(c_dim("~ Token counts are estimates (characters / 4); the AI CLIs don't report real tokens in a common way."))

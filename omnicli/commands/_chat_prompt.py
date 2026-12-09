@@ -70,14 +70,14 @@ Type / to open the command menu; use ↑/↓ to choose and Enter to select."""
 
 
 def find_image_paths(line: str) -> List[Tuple[int, int, str]]:
-    """(start, end, real path) for every existing image file path in the typed/dropped text."""
+    """(start, end, real path) for every existing non-symlink image file path in typed/dropped text."""
     found = []
     for m in _PATH_RE.finditer(line):
         raw = m.group(1) or m.group(2)
         cand = raw if raw is not None else re.sub(r"\\(.)", r"\1", m.group(3))
         p = Path(cand).expanduser()
         try:
-            if p.suffix.lower() in IMAGE_EXTS and p.is_file():
+            if p.suffix.lower() in IMAGE_EXTS and not p.is_symlink() and p.is_file():
                 found.append((m.start(), m.end(), str(p.resolve())))
         except OSError:
             continue

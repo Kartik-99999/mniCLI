@@ -401,7 +401,7 @@ def check_forbidden_flags_and_secrets(repo_root: Path = REPO_ROOT) -> List[str]:
                         if bad in low:
                             errors.append(f"{rel}:{node.lineno}: forbidden adapter flag literal {bad!r}")
 
-    scan_roots = ["omnicli", "bin", "scripts", ".github", "tests"]
+    scan_roots = ["omnicli", "bin", "scripts", ".github", "tests", "docs"]
     scan_files: List[Path] = []
     for root_name in scan_roots:
         p = repo_root / root_name
@@ -409,7 +409,7 @@ def check_forbidden_flags_and_secrets(repo_root: Path = REPO_ROOT) -> List[str]:
             scan_files.extend(
                 sorted(f for f in p.rglob("*") if f.is_file() and "__pycache__" not in f.parts and not f.name.endswith(".pyc"))
             )
-    for single in ("pyproject.toml", "README.md"):
+    for single in ("pyproject.toml", "setup.py", "README.md", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md"):
         sp = repo_root / single
         if sp.is_file():
             scan_files.append(sp)

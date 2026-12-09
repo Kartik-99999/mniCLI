@@ -37,7 +37,8 @@ def _cache_path() -> Path:
 
 def _load_cache() -> Dict:
     try:
-        return json.loads(_cache_path().read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(_cache_path(), max_bytes=1_000_000, reject_symlinks=True)
+        return json.loads(text)
     except Exception:
         return {}
 

@@ -23,7 +23,24 @@ All measurements were collected directly on macOS `arm64` (`Python 3.9.6`) with 
 
 ---
 
-## Reproducing M5 Benchmarks Locally
+## Post-M9 Re-Verification (`scripts/benchmark.py`, macOS arm64 Python 3.9.6)
+
+Re-executed directly on the final M9 working tree:
+
+- **CI Schema Gate Run (`--runs 3 --json` -> `scripts/ci_checks.py --check-bench`):** **`[PASS]`**
+  - `cli_cold_start`: `median 26.43 ms` (`min 26.22 ms`, `max 26.43 ms`)
+  - `redact_plain_1mb_ms`: `38.45 ms` | `redact_secret_1mb_ms`: `50.45 ms` | `sanitize_terminal_1mb_ms`: `3.77 ms`
+  - `ledger_rankings_5k_10k_ms`: `124.85 ms` | `ledger_score_candidates_5k_10k_ms`: `118.52 ms` (`ledger_peak_kb: 18884.9`)
+  - `dag_validate_200_ms`: `0.32 ms` | `dag_run_parallel_200_ms`: `3.87 ms` | `status_snapshot_50_tasks_ms`: `3.39 ms` | `collect_logs_150_files_ms`: `4.19 ms`
+- **Extended Run (`--runs 8 --json`):**
+  - `cli_cold_start`: `median 25.22 ms` (`min 24.88 ms`, `max 25.81 ms`, still ~`2.73x` faster than the `68.87 ms` pre-M5 baseline)
+  - `redact_plain_1mb_ms`: `37.5 ms` | `redact_secret_1mb_ms`: `50.91 ms` | `sanitize_terminal_1mb_ms`: `3.8 ms`
+  - `ledger_rankings_5k_10k_ms`: `122.66 ms` | `ledger_score_candidates_5k_10k_ms`: `118.52 ms` (`ledger_peak_kb: 18884.9`)
+  - `dag_validate_200_ms`: `0.32 ms` | `dag_run_parallel_200_ms`: `3.8 ms` | `status_snapshot_50_tasks_ms`: `3.38 ms` | `collect_logs_150_files_ms`: `4.19 ms`
+
+---
+
+## Reproducing Benchmarks Locally
 
 ```bash
 PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 scripts/benchmark.py --runs 8 --json

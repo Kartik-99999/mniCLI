@@ -148,18 +148,7 @@ def _writable(p: Path) -> bool:
 
 
 def _atomic_write_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-        os.replace(tmp, str(path))
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    security.atomic_write_json(path, data, mode=0o600, private_parent=False)
 
 
 def _json_error(ex: ValueError) -> str:
@@ -189,7 +178,8 @@ def _load_specs() -> Dict[str, Dict]:
 
 def _read_health_cache() -> Dict:
     try:
-        data = json.loads(paths.health_cache_path().read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(paths.health_cache_path(), max_bytes=512_000, reject_symlinks=True)
+        data = json.loads(text)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -290,7 +280,7 @@ def check_git_identity() -> Check:
 
 def _fix_create_home(home: Path) -> FixFn:
     def fix() -> Tuple[bool, str]:
-        home.mkdir(parents=True, exist_ok=True)
+        security.ensure_private_dir(home, mode=0o700)
         return True, f"created {_tilde(home)}"
     return fix
 
@@ -350,11 +340,12 @@ def check_agents_config() -> List[Check]:
     shown = _tilde(path)
     ignore_hint = f"fix {shown} (or move it aside to use the built-in adapters)"
     try:
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(path, max_bytes=512_000, reject_symlinks=True, allow_missing=False)
+        cfg = json.loads(text)
     except ValueError as ex:
         return [Check(FAIL, "agents.json", f"invalid JSON: {_json_error(ex)} - OmniCLI ignores the whole file",
                       ignore_hint)]
-    except OSError as ex:
+    except (OSError, security.SecurityError) as ex:
         return [Check(FAIL, "agents.json", f"cannot be read: {ex}", ignore_hint)]
     if not isinstance(cfg, dict):
         return [Check(FAIL, "agents.json", "must be a JSON object like {\"agents\": {...}, \"disabled\": [...]} "
@@ -444,11 +435,12 @@ def check_settings(specs: Dict[str, Dict]) -> List[Check]:
         return [Check(PASS, "config.json", "not present - using the defaults")]
     shown = _tilde(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(path, max_bytes=512_000, reject_symlinks=True, allow_missing=False)
+        data = json.loads(text)
     except ValueError as ex:
         return [Check(FAIL, "config.json", f"invalid JSON: {_json_error(ex)} - every saved default is ignored",
                       f"fix {shown} or move it aside")]
-    except OSError as ex:
+    except (OSError, security.SecurityError) as ex:
         return [Check(FAIL, "config.json", f"cannot be read: {ex}", f"check the permissions of {shown}")]
     if not isinstance(data, dict):
         return [Check(FAIL, "config.json", "must be a JSON object of settings - every saved default is ignored",
@@ -606,7 +598,8 @@ def _fix_mark_stopped(rec: Dict) -> FixFn:
 
     def fix() -> Tuple[bool, str]:
         state_path = paths.project_state_dir(project_dir) / "state.json"
-        data = json.loads(state_path.read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(state_path, max_bytes=4_000_000, reject_symlinks=True, allow_missing=False)
+        data = json.loads(text)
         if data.get("phase") != "running" or runs.pid_alive(data.get("pid", 0)):
             return False, f"left {_tilde(project_dir)} alone - it is no longer an interrupted run"
         data["phase"] = "stopped"
@@ -627,10 +620,11 @@ def check_runs() -> List[Check]:
     reg = paths.runs_registry_path()
     if reg.exists():
         try:
-            data = json.loads(reg.read_text(encoding="utf-8"))
+            text, _t, _s = security.safe_read_text(reg, max_bytes=4_000_000, reject_symlinks=True, allow_missing=False)
+            data = json.loads(text)
             if not isinstance(data, dict):
                 raise ValueError("not a JSON object")
-        except ValueError as ex:
+        except (ValueError, OSError, security.SecurityError) as ex:
             return [Check(WARN, "run registry", f"{_tilde(reg)} is unreadable ({_json_error(ex)}) - "
                           "`omnicli runs` can't list anything", "move it aside; it is rebuilt as runs start")]
     records = runs.list_runs(include_missing=True)

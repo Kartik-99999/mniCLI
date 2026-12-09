@@ -8,7 +8,7 @@ task's verify command → the lead reviews (approve / revise) → git checkpoint
 ## Hard rules
 - **Python 3.9 standard library only.** The system `/usr/bin/python3` is 3.9.6: no `X | Y` unions at
   runtime, no `match`, no 3.10+ APIs. No third-party dependencies (that is a feature of the project).
-- **Run the full suite after every change** (currently 542 tests, all must pass):
+- **Run the full suite after every change** (`652+` deterministic tests, all must pass):
   `PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"`
 - **Tests never touch the real `~/.omnicli`**: every test module sets
   `os.environ["OMNICLI_HOME"] = tempfile.mkdtemp(...)` *before* importing omnicli modules.

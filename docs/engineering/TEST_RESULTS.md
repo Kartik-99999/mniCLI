@@ -224,3 +224,32 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`ux_frontend_specialist` (`5c91209c`):** Identified and verified closure of 1s `#roster` DOM wipes / `.bar` live-region chatter, WCAG AA contrast ratios across `--muted` / `.roster-wrap h2` / `--*-ink` tokens / jersey numbers, `:focus-visible`, Pause/Resume + visibility polling, `403`/`503`/offline banners, `--json` banner/error routing, `NO_COLOR`/`FORCE_COLOR`, and mobile reflow -> **Verdict: PASS**.
 - **`independent_reviewer` (`45863a30`):** First review caught vacuous `sys.stdout.isatty` mock under `redirect_stdout` in `tests/test_m8_ux_packaging.py` plus minor `profiles show` banner / doc notes; after `_TTYStringIO` positive+negative controls and doc fixes, re-audited and returned **Verdict: PASS**.
+
+---
+
+## M9 — Final Hardening & Independent Sign-Off Verification (`tests/test_m9_hardening.py`)
+
+### 1. Full Test Suite & Coverage Gate (Unsandboxed Host Execution Post-Final-Code-Edit)
+
+- **Standalone Full Suite:** `cd /Users/kartikbhardwaj/omnicli && /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v` -> **`Ran 656 tests in 66.878s` -> `OK`** (`0` failures, `0` errors, `0` skipped).
+- **Traced Coverage Run:** `cd /Users/kartikbhardwaj/omnicli && /Library/Developer/CommandLineTools/usr/bin/python3 scripts/measure_coverage.py --json` -> **`656` tests (`ok=True`, `F=0`, `E=0`, `S=0`)**, **`Overall: 85.8%`** (`14,501 / 16,896`), **`Critical Modules (18): 90.5%`** (`6,085 / 6,725`).
+- **Coverage CI Gate:** `python3 scripts/ci_checks.py --check-coverage ... --min-critical 85.0` -> **`[PASS] OmniCLI CI checks passed.`**
+- **Breakdown:** `652` prior tests + `4` new M9 regression tests (`tests/test_m9_hardening.py`) verifying finite usage handling & `allow_nan=False`, `ai_ensemble` secret redaction + `0o600` + symlink refusal, `_doctor_checks`/`visual`/`chat`/`_chat_prompt`/`scanner`/`config_cmd` symlink refusal & `0o600` attachment copies, and `stderr` error routing in `arena`/`sessions`/`profiles`, plus fixing CWD-independence in `tests/test_modular_architecture.py`.
+
+### 2. Static Checks, Benchmarks & Packaging Smoke Verification (Post-Final-Code-Edit)
+
+- **Bytecode & Static/Workflow/Secret Audit:** `python3 -m compileall -q -f omnicli tests scripts bin setup.py && python3 scripts/ci_checks.py` -> **`[PASS] OmniCLI CI checks passed.`**
+- **Benchmark Gate (`--runs 3 --json` -> `--check-bench`):** **`[PASS] OmniCLI CI checks passed.`** (`cli_cold_start median 26.43 ms`; 8-run median `25.22 ms`).
+- **Packaging (`setuptools 58.0.4` `--no-build-isolation` + Venv Install):** Built `omnicli-2.0.0-py3-none-any.whl` and `omnicli-2.0.0.tar.gz`, passed `scripts/ci_checks.py --check-dist ... --site-packages ...` -> **`[PASS] OmniCLI CI checks passed.`**, verified installed `omnicli --version`, `cliconnect --version`, and `python -m omnicli --version` (`omnicli v2.0.0`), and verified offline routing eval smoke (`omnicli eval --simulate-routing --no-save --json`: `5/5` evidence scenarios passed, `1.0` accuracy vs `0.8` baseline).
+
+### 3. M9 Multi-Specialist Audit Sign-Offs
+
+- **`qa_engineer` (`9a16c08c`, pre-fix M8 `c483c5c`):** Verified test taxonomy, zero live-network test drift, and coverage hygiene -> **Verdict: PASS**.
+- **`security_engineer` (`149c1769`, pre-fix M8 `c483c5c`):** Audited trust boundaries TB1–TB6 and verified critical mitigations & fail-closed policies -> **Verdict: PASS**.
+- **`independent_reviewer` (`d89cd656`):** Initial deep M9 audit rated `c483c5c` at `9.2/10` (`NEEDS FIXES`) citing secondary `SEC-04`/`REL-06` gaps, `stderr` routing, and CI/doc drift. After fixing all items, `d89cd656` inspected all modified source files, workflows, docs, and `tests/test_m9_hardening.py` directly on disk and issued **Verdict: PASS (`9.5 / 10` vs `8.3 / 10` baseline)**.
+
+### 4. Disclosed Verification Boundaries (Non-Executed Externally)
+
+- Live remote GitHub Actions execution across `ubuntu-latest` (`bubblewrap` + `AppArmor` + Linux `os.waitid(WNOWAIT)`) and `macos-latest` (`Python 3.9–3.13`) has not yet run on GitHub (awaits branch push/PR trigger).
+- Native Windows (`win32`) is unsupported without WSL2 (`docs/COMPATIBILITY.md`).
+- Automated test suites use `tests/fake_agent.py` rather than live commercial AI CLIs.

@@ -90,7 +90,16 @@ def handler(args):
             print("Visual review error: invalid --output path ({})".format(ex), file=sys.stderr)
             return 2
     else:
-        output = (target / ".omnicli" / "review" / "screenshots" / "latest.png").resolve()
+        try:
+            output = security.resolve_within(
+                target,
+                ".omnicli/review/screenshots/latest.png",
+                allow_root=False,
+                reject_symlinks=True,
+            )
+        except security.SecurityError as ex:
+            print("Visual review error: unsafe screenshot output path ({})".format(ex), file=sys.stderr)
+            return 2
     security.ensure_private_dir(output.parent, mode=0o700)
     app = None
     safe_env = security.filtered_env(allow_fake_env=False)

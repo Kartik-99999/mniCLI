@@ -460,7 +460,7 @@ def handle_replay(args) -> int:
         target, state = prepare_replay(args.ref, args.dir)
         cfg = _build_config(args, target)
     except (ValueError, OSError) as ex:
-        print("Replay error: {}".format(ex))
+        print("Replay error: {}".format(ex), file=sys.stderr)
         return 1
     cfg.goal = state.get("goal", "")
     cfg.project_name = state.get("project_name") or target.name
@@ -551,7 +551,7 @@ def handle_fork(args) -> int:
         target, state, workers = prepare_fork(args.ref, args.task, args.agent, getattr(args, "dir", None))
         cfg = _build_config(args, target)
     except (ValueError, OSError) as ex:
-        print("Fork error: {}".format(ex))
+        print("Fork error: {}".format(ex), file=sys.stderr)
         return 1
     cfg.goal = state.get("goal", "")
     cfg.project_name = (state.get("project_name") or target.name) + " (fork)"

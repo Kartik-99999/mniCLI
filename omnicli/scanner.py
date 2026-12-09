@@ -107,7 +107,8 @@ class CliScanner:
     def _load_cache(self) -> bool:
         if self.cache_path.exists():
             try:
-                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                text, _t, _s = security.safe_read_text(self.cache_path, max_bytes=2_000_000, reject_symlinks=True)
+                data = json.loads(text)
                 self.tools = {k: CliTool.from_dict(v) for k, v in data.get("tools", {}).items()}
                 return True
             except Exception:
