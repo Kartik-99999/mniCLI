@@ -4,17 +4,21 @@ OmniCLI brings AI coding CLIs together to plan, build, verify, and review a proj
 
 ![OmniCLI chat mode](docs/chat.png)
 
-OmniCLI is tested on macOS with Python 3.9. Linux should work, but is not yet verified. Windows is not supported because process management uses Unix process groups.
+OmniCLI is host-verified on macOS (`arm64`, Python 3.9.6) with GitHub Actions CI configured across macOS and Ubuntu Linux (`bubblewrap`) for Python `3.9–3.13`, and uses only the Python standard library at runtime. Native Windows is not supported because process management uses Unix process groups and POSIX file locks (see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
 Tested AI CLI versions: Claude 2.1.332, Codex CLI 0.172.0, agy 1.5.18, and Muse 1.4.24.
-
-<!-- Add a screenshot or GIF here. -->
 
 ---
 
 ## ⚡ Quick Start
 
-Install OmniCLI from a checkout with `python3 -m pip install .`, then start chat mode or a team run:
+Install OmniCLI (`v2.0.0`, also runnable directly as `python3 -m omnicli` or via the backward-compatible legacy `cliconnect` alias) from a checkout:
+
+```bash
+python3 -m pip install .
+# Or without build isolation on older Python 3.9 setuptools:
+python3 -m pip install --no-deps --no-build-isolation .
+```
 
 ```bash
 # Chat with your lead AI
@@ -74,7 +78,7 @@ omnicli memory
 omnicli arena 1 t3 --agents claude,codex,muse
 
 # Review a UI screenshot with an image-capable reviewer
-omnicli review --image ./homepage.png --focus visual layout responsive behavior
+omnicli review --image ./homepage.png visual layout responsive behavior
 
 # Start a local app, open it, capture the screen, and review the screenshot
 omnicli visual -d ./todo-app --start-command "python3 -m http.server 8000" --url http://localhost:8000
@@ -162,8 +166,7 @@ How it behaves:
   installed>`, read-only checks (`test`, `grep`, `diff`, …), joined with `&&`/`||` or piped into read-only tools.
   No inline code, `$`, `;`, sub-shells, URLs, `..` or paths outside the project. Anything else is dropped (the task
   is then reviewed by reading the code), and every command that will run is shown in full with the plan. Checks
-  run **without a shell** (nothing is expanded after checking), and on macOS each process runs under
-  `sandbox-exec`: **no network; nothing in your home folder can be read except the project and toolchain folders;
+  run **without a shell** (nothing is expanded after checking), and each process runs fail-closed under an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` `bwrap` on Linux): **no network; nothing in your home folder can be read except the project and toolchain folders;
   no programs from your home folder, no `security`/`curl`/`ssh`; no writes outside the project and temp/caches**. Opt out knowingly with `omnicli config set verify_policy trust` /
   `verify_sandbox false`. The tests themselves are still AI-written code — for untrusted projects use a container/VM.
 - **No secrets leak to the AIs** – AI CLIs and the commands they run get an allow-listed environment: basics,
@@ -433,40 +436,61 @@ omnicli recipe run python-service -d ./my-service
 
 ---
 
-## 🧪 Testing
+## 🧪 Testing & Verification
 
-Run the included unit test suite:
+Run the included offline unit/integration test suite, static hygiene/workflow audit, stdlib coverage measurement, and reproducible benchmarks (no AI provider API keys required):
 
 ```bash
-cd ~/omnicli
+python3 -m compileall -q -f omnicli tests scripts bin setup.py
+python3 scripts/ci_checks.py
 PYTHONPATH=. python3 -m unittest discover -s tests -p "test_*.py"
+python3 scripts/measure_coverage.py --critical-only
+python3 scripts/benchmark.py --runs 3 --json
 ```
+
+Run offline routing & agent evaluations cleanly with:
+
+```bash
+omnicli eval --simulate-routing --no-save
+```
+
+---
+
+## 📚 Documentation
+
+- **[Security Policy & Trust Boundaries](SECURITY.md)** (`verify_sandbox=true` fail-closed defaults, env filtering, redaction)
+- **[Architecture Guide](docs/ARCHITECTURE.md)** (module boundaries & dependency flow)
+- **[Platform Compatibility Matrix](docs/COMPATIBILITY.md)** (macOS/Linux `bubblewrap`, Python `3.9–3.13`, packaging)
+- **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** (sandbox setup, legacy `setuptools 58.0.4`, quota caps, `office` lock keys)
+- **[Contributing Guide](CONTRIBUTING.md)** & **[Changelog](CHANGELOG.md)**
+- **Engineering Audit & Benchmarks:** [docs/engineering/](docs/engineering/PROGRESS.md) (`PROGRESS.md`, `AUDIT_FINDINGS.md`, `TEST_RESULTS.md`, `BENCHMARK_RESULTS.md`, `SECURITY_ASSESSMENT.md`)
 
 ---
 
 ## 📂 Architecture
 
-```
+```text
 omnicli/
-├── bin/
-│   └── omnicli              # Global CLI runner script (shebang python3)
+├── .github/workflows/       # SHA-pinned CI & security workflows (macOS/Linux Py 3.9–3.13)
+├── bin/omnicli              # Standalone CLI runner script
 ├── omnicli/
-│   ├── cli.py               # Main CLI entrypoint & subcommands
-│   ├── agents.py            # AI CLI adapters (claude/codex/agy/muse), headless runs, health checks
-│   ├── conductor.py         # Team mode: lead plans → workers build → verify → review → checkpoint → final check
-│   ├── teamopts.py          # Flags + saved-settings mapping shared by team / resume / continue
-│   ├── model_catalog.py     # Each AI CLI's available models (from the CLI itself) + validation
-│   ├── picker.py            # Numbered menus used by setup and chat
-│   ├── paths.py · ledger.py · runs.py · settings.py   # file locations, usage log, run registry, config
-│   ├── commands/            # Claude-style commands: agents usage runs/resume/continue status logs
-│   │                        #   doctor config/init undo export review (one module each)
-│   ├── scanner.py           # Device CLI discovery & inventory cache
-│   ├── planner.py           # 1-command project intent planner & DAG generator
-│   ├── engine.py            # Execution orchestrator with live streaming & fallbacks
-│   ├── context.py           # Inter-CLI variable and output interpolation
-│   ├── recipes.py           # Recipe management & catalog
-│   ├── ui.py                # ANSI terminal UI, tables, badges, and banners
-│   └── models.py            # Core data structures (CliTool, Step, Pipeline)
-├── recipes/                 # Reusable pipeline templates (JSON/TOML)
-└── tests/                   # Automated unit tests
+│   ├── __main__.py          # `python3 -m omnicli` entrypoint
+│   ├── cli.py               # Lazy CLI entrypoint, help, JSON/stderr routing & Py3.9 TOML parser
+│   ├── conductor*.py        # Modular team orchestrator (tasks, execution, prompts, git)
+│   ├── engine.py · dag.py   # Validated DAG & parallel pipeline execution orchestrator
+│   ├── runtime_proc.py      # Non-blocking selectors I/O, monotonic timeouts & PGID tree reaper
+│   ├── safecmd.py           # AST verify parser + fail-closed sandbox-exec / bubblewrap runner
+│   ├── security.py          # Env allowlist, secret redaction, 0o600/0o700 & path containment
+│   ├── storage.py           # Locked atomic JSON persistence & corruption quarantine
+│   ├── evals.py             # Reproducible offline evaluation harness (`omnicli eval`)
+│   ├── agents.py · ledger.py · budgets.py · profiles.py · runs.py · settings.py
+│   ├── commands/            # Pluggable subcommands (`doctor`, `office`, `status`, `chat`, etc.)
+│   │   └── office_assets/   # Zero-dependency accessible HTML/CSS/SVG/JS live scenes
+│   └── ui.py · models.py · context.py · planner.py · recipes.py · scanner.py
+├── scripts/
+│   ├── ci_checks.py         # AST Py3.9 compat, zero-deps, secret/flag, workflow & dist gate
+│   ├── measure_coverage.py  # Stdlib `trace` + `dis.findlinestarts` coverage tool
+│   └── benchmark.py         # Offline performance & memory benchmark suite
+├── pyproject.toml · setup.py · MANIFEST.in
+└── tests/                   # Automated unit, security, concurrency, CI & UX regression suites
 ```

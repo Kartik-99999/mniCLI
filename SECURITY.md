@@ -8,7 +8,7 @@ OmniCLI orchestrates multiple AI coding CLIs alongside project build/test comman
 
 1. **OS-Enforced Verification Sandbox (`verify_sandbox=true`, default):**
    - `safecmd` parses verification commands once (without `/bin/sh`) into an explicit AST and validates allowed executables, flags, and project-contained paths.
-   - Because build/test runners (`pytest`, `unittest`, `node --test`, `npm test`, `cargo test`) inherently run project code, `verify_sandbox=true` executes verification inside an OS sandbox (`sandbox-exec` on macOS).
+   - Because build/test runners (`pytest`, `unittest`, `node --test`, `npm test`, `cargo test`) inherently run project code, `verify_sandbox=true` executes verification inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` `bwrap` on Linux).
    - **Fail-Closed Guarantee:** If `verify_sandbox=true` and no supported OS sandbox is active on the current host, verification commands refuse to execute (`exit 126`) rather than silently running unsandboxed. Users operating inside an external container/VM may explicitly opt out via `omnicli config set verify_sandbox false`.
 
 2. **Isolated Child Environments:**

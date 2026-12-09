@@ -199,3 +199,28 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 
 - **`devops_release_engineer` (`0373284f`):** Designed hardened CI matrix & `ci_checks.py`, surfacing Ubuntu 24.04 `bubblewrap` AppArmor userns gating, macOS `hostedtoolcache` sandbox considerations, `setuptools>=77` `Metadata-Version: 2.4` wheel handling, and step-indentation audit cases.
 - **`independent_reviewer` (`3471e796`):** First review caught Python 3.9 `_load_toml` key escaping/empty-key/`=`/inline-table edge cases, YAML `#` comment / permission-spacing / block-scalar bypasses in `ci_checks.py`, `venv-wheel` `pip` upgrade need, and missing regression tests; after all fixes, re-audited and returned **Verdict: PASS**.
+
+---
+
+## M8 — Packaging, Branding, Documentation & UX Polish (`setup.py`, `MANIFEST.in`, `ui.py`, `cli.py`, `office*`, `tests/test_m8_ux_packaging.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M8-Edit)
+
+- **Command:** `PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 652 tests in 69.597s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `644` prior tests + `8` new M8 regression tests covering `python3 -m omnicli`, legacy `setuptools 58.0.4` vs modern PEP 621 `setup.py`, `--json` error & TTY banner isolation (with `_TTYStringIO`), `NO_COLOR`/`FORCE_COLOR` & `print_panel` alignment, `office` accessibility/contrast/lock-banner markers, and `ai_ensemble` branding (`tests/test_m8_ux_packaging.py`).
+
+### 2. Targeted M8 Checks & Legacy `setuptools 58.0.4` Packaging Smoke Test (Post-Final-M8-Edit)
+
+- **Static & Hygiene Audit:** `python3 -m compileall -q -f omnicli tests scripts bin setup.py && python3 scripts/ci_checks.py` -> **`[PASS] OmniCLI CI checks passed.`**
+- **Focused UX/Packaging Suite:** `PYTHONPATH=. python3 -m unittest -v tests.test_m8_ux_packaging` -> **`Ran 8 tests in 0.116s -> OK`**.
+- **Legacy `setuptools 58.0.4` `--no-build-isolation` Wheel + sdist + Isolated Venv Smoke Test:**
+  - `python3 -m pip wheel --no-deps --no-build-isolation -w ... .` built `omnicli-2.0.0-py3-none-any.whl` (replacing prior `UNKNOWN-0.0.0-py3-none-any.whl`).
+  - `python3 setup.py sdist --dist-dir ...` built `omnicli-2.0.0.tar.gz` including `office_assets/*` via `MANIFEST.in`.
+  - Installed built wheel into isolated venv (`--no-deps --no-index --find-links ...`) and verified `scripts/ci_checks.py --check-dist ... --site-packages ...` -> **`[PASS] OmniCLI CI checks passed.`**; verified `omnicli --version`, `cliconnect --version`, and `python -m omnicli --version` -> `omnicli v2.0.0` (`EVAL_SMOKE_OK 5 5` verified on installed wheel entrypoints).
+
+### 3. Independent Review Gates
+
+- **`ux_frontend_specialist` (`5c91209c`):** Identified and verified closure of 1s `#roster` DOM wipes / `.bar` live-region chatter, WCAG AA contrast ratios across `--muted` / `.roster-wrap h2` / `--*-ink` tokens / jersey numbers, `:focus-visible`, Pause/Resume + visibility polling, `403`/`503`/offline banners, `--json` banner/error routing, `NO_COLOR`/`FORCE_COLOR`, and mobile reflow -> **Verdict: PASS**.
+- **`independent_reviewer` (`45863a30`):** First review caught vacuous `sys.stdout.isatty` mock under `redirect_stdout` in `tests/test_m8_ux_packaging.py` plus minor `profiles show` banner / doc notes; after `_TTYStringIO` positive+negative controls and doc fixes, re-audited and returned **Verdict: PASS**.

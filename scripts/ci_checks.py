@@ -201,6 +201,8 @@ class _PyAuditVisitor(ast.NodeVisitor):
                 return
             self._err(lineno, "unguarded or non-allowlisted 'tomli' import breaks zero-dependency guarantee")
             return
+        if top_mod == "setuptools" and self.rel == "setup.py":
+            return
         if top_mod not in self.stdlib:
             self._err(lineno, f"non-stdlib import '{full_name}' breaks zero runtime dependency requirement")
 
@@ -294,6 +296,9 @@ def check_python_sources(repo_root: Path = REPO_ROOT) -> List[str]:
     bin_cli = repo_root / "bin" / "omnicli"
     if bin_cli.is_file():
         targets.append(bin_cli)
+    setup_py = repo_root / "setup.py"
+    if setup_py.is_file():
+        targets.append(setup_py)
 
     for path in targets:
         rel = path.relative_to(repo_root).as_posix()

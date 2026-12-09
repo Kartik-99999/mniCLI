@@ -47,7 +47,7 @@ def synthesize(output_dir: Optional[str] = None):
     report_lines = [
         "# AI Trio Ensemble Report",
         f"**Generated:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        "**Orchestrator:** OmniCLI (cliconnect)",
+        "**Orchestrator:** OmniCLI",
         "",
         "## Executive Summary",
         "| Agent CLI | Role | Status | Key Metric |",

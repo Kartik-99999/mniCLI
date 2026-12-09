@@ -18,6 +18,8 @@ from omnicli.ui import (
     BADGE_INFO,
     BADGE_SUCCESS,
     BADGE_WARN,
+    Colors,
+    badge,
     c_bold,
     c_cyan,
     c_dim,
@@ -25,6 +27,7 @@ from omnicli.ui import (
     c_magenta,
     c_red,
     c_yellow,
+    colorize,
     print_banner,
     print_panel,
     print_table,
@@ -101,8 +104,8 @@ def handle_project(args, scanner: CliScanner):
     """Builds and executes an ordered project pipeline from a single high-level command or intent."""
     intent = " ".join(args.goal).strip()
     if not intent:
-        print(f"{BADGE_WARN} Please provide a project goal or instruction.")
-        print("Example: omnicli project 'create a react app with tailwind and git repo'")
+        print(f"{badge('warn', stream=sys.stderr)} Please provide a project goal or instruction.", file=sys.stderr)
+        print("Example: omnicli project 'create a react app with tailwind and git repo'", file=sys.stderr)
         return 1
 
     project_name = getattr(args, "name", None)
@@ -472,7 +475,7 @@ def handle_run(args, scanner: CliScanner):
 
     file_path = Path(args.file).resolve()
     if not file_path.exists():
-        print(f"{c_red('Error:')} Pipeline file not found: {file_path}")
+        print(f"{colorize('Error:', Colors.BRIGHT_RED, stream=sys.stderr)} Pipeline file not found: {file_path}", file=sys.stderr)
         return 1
 
     try:
@@ -486,7 +489,7 @@ def handle_run(args, scanner: CliScanner):
             data = json.loads(content)
         pipeline = Pipeline.from_dict(data)
     except Exception as ex:
-        print(f"{c_red('Error:')} Failed to parse pipeline file: {ex}")
+        print(f"{colorize('Error:', Colors.BRIGHT_RED, stream=sys.stderr)} Failed to parse pipeline file: {ex}", file=sys.stderr)
         return 1
 
     engine = ExecutionEngine(scanner=scanner)
@@ -520,7 +523,7 @@ def handle_recipe(args, scanner: CliScanner):
         name = args.name
         pipeline = rm.get_pipeline(name)
         if not pipeline:
-            print(f"{c_red('Error:')} Recipe '{name}' not found. Run 'omnicli recipe list' to see options.")
+            print(f"{colorize('Error:', Colors.BRIGHT_RED, stream=sys.stderr)} Recipe '{name}' not found. Run 'omnicli recipe list' to see options.", file=sys.stderr)
             return 1
 
         print(f"\n{BADGE_INFO} Running recipe: {c_bold(c_cyan(pipeline.name))}")
@@ -547,11 +550,12 @@ def handle_team(args, scanner: CliScanner):
     from omnicli import runs, settings
 
     want_json = bool(getattr(args, "json", False))
+    status_stream = sys.stderr if want_json else sys.stdout
 
     def fail(msg: str, target=None, code: int = 1) -> int:
-        print(msg)
+        # Keep --json stdout restricted to the single JSON summary payload.
+        print(msg, file=status_stream)
         if want_json:
-            import re
             plain = re.sub(r"\x1b\[[0-9;]*m", "", msg)
             print(json.dumps({"dir": str(target) if target else None, "phase": None, "complete": False,
                               "exit_code": code,
@@ -563,23 +567,24 @@ def handle_team(args, scanner: CliScanner):
     resume = bool(args.resume)
     if getattr(args, "continue_run", False):
         if goal:
-            return fail(f"{BADGE_WARN} -c/--continue resumes your most recent unfinished run and takes no goal. "
+            return fail(f"{badge('warn', stream=status_stream)} -c/--continue resumes your most recent unfinished run and takes no goal. "
                         "Start a new run without -c, or pick a run with: omnicli resume")
         resume = True
         if not args.dir:
             rec = runs.most_recent_run(unfinished_only=True)
             if not rec:
-                return fail(f"{BADGE_INFO} No unfinished team run to continue. Start one with: "
+                return fail(f"{badge('info', stream=status_stream)} No unfinished team run to continue. Start one with: "
                             'omnicli team "<goal>" -d DIR')
             if rec.get("alive"):
-                return fail(f"{BADGE_WARN} The most recent run ({rec['dir']}) is still running in process "
+                return fail(f"{badge('warn', stream=status_stream)} The most recent run ({rec['dir']}) is still running in process "
                             f"{rec.get('pid')}. Check it with: omnicli status", rec["dir"])
             args.dir = rec["dir"]
-            print(f"{BADGE_INFO} Continuing {c_bold(rec.get('project_name') or Path(rec['dir']).name)} "
-                  f"({rec.get('phase', '?')})")
+            proj_lbl = rec.get("project_name") or Path(rec["dir"]).name
+            print(f"{badge('info', stream=status_stream)} Continuing {colorize(proj_lbl, Colors.BOLD, stream=status_stream)} "
+                  f"({rec.get('phase', '?')})", file=status_stream)
 
     if not goal and not resume:
-        return fail(f"{BADGE_WARN} Give the team a goal, e.g.:\n"
+        return fail(f"{badge('warn', stream=status_stream)} Give the team a goal, e.g.:\n"
                     '  omnicli team "build a todo web app with a FastAPI backend, SQLite and tests" -d ./todo-app')
 
     if args.dir:
@@ -590,7 +595,7 @@ def handle_team(args, scanner: CliScanner):
         target = (Path.cwd() / _slugify(goal)).resolve()
 
     if target in (Path.home().resolve(), Path("/").resolve()):
-        return fail(f"{c_red('Refusing to run:')} {target} is your home/root directory. Point --dir at a project folder.",
+        return fail(f"{colorize('Refusing to run:', Colors.BRIGHT_RED, stream=status_stream)} {target} is your home/root directory. Point --dir at a project folder.",
                     target)
 
     from omnicli.teamopts import build_team_config
@@ -599,8 +604,9 @@ def handle_team(args, scanner: CliScanner):
     try:
         cfg = build_team_config(args, goal=goal, project_dir=target, resume=resume, project_name=name)
     except ValueError as ex:
-        return fail(f"{c_red('Error:')} {ex}", target)
-    print(f"{BADGE_INFO} Project directory: {c_bold(str(target))}")
+        return fail(f"{colorize('Error:', Colors.BRIGHT_RED, stream=status_stream)} {ex}", target)
+    print(f"{badge('info', stream=status_stream)} Project directory: {colorize(str(target), Colors.BOLD, stream=status_stream)}",
+          file=status_stream)
     team = conductor_mod.Conductor(cfg)
     rc = team.run()
     if want_json:  # exactly one JSON object, always the last stdout line
@@ -631,16 +637,56 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args_list and not args_list[0].startswith("-"):
         first_token = args_list[0]
         known = _known_subcommands()
-        if first_token not in known:
-            # A typo of an omnicli command (e.g. `omnicli ussage`) - not a real program to pass through
+        if first_token == "help":
+            if len(args_list) > 1:
+                help_target = args_list[1]
+                if help_target in known:
+                    try:
+                        return main([help_target, "--help"])
+                    except SystemExit as ex:
+                        return int(ex.code or 0)
+                if not help_target.startswith("-"):
+                    print(
+                        f"{colorize('Unknown help topic:', Colors.BRIGHT_RED, stream=sys.stderr)} {help_target}. "
+                        "Run 'omnicli --help' to see available commands.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            try:
+                return main(["--help"])
+            except SystemExit as ex:
+                return int(ex.code or 0)
+        elif first_token not in known:
+            # A typo or unknown command (e.g. `omnicli ussage`) - avoid running typos via ExecutionEngine
             import difflib
             import shutil
-            if not shutil.which(first_token) and "->" not in " ".join(args_list):
-                guess = difflib.get_close_matches(first_token.lower(), sorted(known), n=1, cutoff=0.7)
+            if not shutil.which(first_token) and "->" not in " ".join(args_list) and "/" not in first_token:
+                guess = difflib.get_close_matches(first_token.lower(), sorted(known), n=1, cutoff=0.6)
                 if guess:
-                    print(f"{c_red('Unknown command:')} {first_token}. Did you mean: omnicli {guess[0]}"
-                          + (" " + " ".join(args_list[1:]) if args_list[1:] else ""))
+                    # Keep non-JSON close-match hints on stdout for CLI caller compat (see tests/test_cmd_chat.py),
+                    # while keeping JSON-output typo invocations free of non-JSON stdout noise.
+                    want_json_flag = (
+                        "--json" in args_list
+                        or "--format=json" in args_list
+                        or any(
+                            args_list[idx] == "--format" and idx + 1 < len(args_list) and args_list[idx + 1] == "json"
+                            for idx in range(len(args_list))
+                        )
+                    )
+                    tip_stream = sys.stderr if want_json_flag else sys.stdout
+                    print(
+                        f"{colorize('Unknown command:', Colors.BRIGHT_RED, stream=tip_stream)} {first_token}. "
+                        f"Did you mean: omnicli {guess[0]}"
+                        + (" " + " ".join(args_list[1:]) if args_list[1:] else ""),
+                        file=tip_stream,
+                    )
                     return 2
+                print(
+                    f"{colorize('Unknown command:', Colors.BRIGHT_RED, stream=sys.stderr)} {first_token}. "
+                    "Run 'omnicli --help' to see available commands.",
+                    file=sys.stderr,
+                )
+                return 2
             from omnicli.scanner import CliScanner
 
             scanner = CliScanner()
@@ -671,18 +717,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = engine.run(pipe)
                 return 0 if res.success else (res.step_results.get(step_id).exit_code if res.step_results else 1)
 
-    if "--version" in args_list and all(a in ("--version", "--no-banner") for a in args_list):
+    if any(f in args_list for f in ("--version", "-V")) and all(
+        a in ("--version", "-V", "--no-banner") for a in args_list
+    ):
         print(f"omnicli v{__version__}")
         return 0
 
+    epilog_text = (
+        "examples:\n"
+        "  omnicli                                        Open interactive team chat (TTY)\n"
+        "  omnicli team \"build a todo API\" -d ./app      Plan, build, verify, and review\n"
+        "  omnicli status --watch                         Watch live team task dashboard\n"
+        "  omnicli office -d ./app                        Open animated local dashboard\n"
+        "  omnicli doctor                                 Verify install, git, and AI CLIs\n"
+        "  omnicli eval --simulate-routing                Run offline routing evaluation\n"
+        "  omnicli git status                             Pass through any local CLI tool\n"
+    )
     parser = argparse.ArgumentParser(
         prog="omnicli",
-        description="OmniCLI: Connect all command-line tools on your device to complete projects.",
+        description="OmniCLI: Connect AI coding CLIs and device tools from one orchestrator.",
+        epilog=epilog_text,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"omnicli v{__version__}")
+    parser.add_argument("-V", "--version", action="version", version=f"omnicli v{__version__}")
     parser.add_argument("--no-banner", action="store_true", help="Suppress the welcome banner")
 
-    subparsers = parser.add_subparsers(dest="subcommand", help="Available subcommands")
+    subparsers = parser.add_subparsers(
+        dest="subcommand",
+        title="subcommands",
+        metavar="COMMAND",
+        help="Run `omnicli COMMAND --help` for subcommand options",
+    )
 
     # 1. Project command (Single command -> full project orchestration)
     p_proj = subparsers.add_parser(
@@ -725,7 +790,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 5. Recipe command
     p_rec = subparsers.add_parser("recipe", help="Manage and run multi-CLI project recipes")
-    p_rec_subs = p_rec.add_subparsers(dest="recipe_action", required=True)
+    p_rec_subs = p_rec.add_subparsers(dest="recipe_action", metavar="ACTION", required=True)
     p_rec_subs.add_parser("list", help="List all built-in and custom recipes")
     p_rec_run = p_rec_subs.add_parser("run", help="Execute a recipe")
     p_rec_run.add_argument("name", help="Name of recipe to run")
@@ -755,12 +820,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     from omnicli.commands import register_all
     register_all(subparsers)
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_list)
 
-    # The banner is for people: never print it into pipes, files or --json output
+    # The banner is for people: never print it into pipes, files or JSON output
     # (`omnicli export > run.md`, `$(omnicli config get lead)`, `omnicli status --json | jq`).
-    if (not args.no_banner and args.subcommand != "--version" and sys.stdout.isatty()
-            and not getattr(args, "json", False)):
+    wants_json = bool(
+        getattr(args, "json", False)
+        or getattr(args, "json_top", False)
+        or getattr(args, "format", None) == "json"
+        or (args.subcommand in ("profiles", "profile") and getattr(args, "profile_action", None) == "show")
+        or (
+            args.subcommand == "budget"
+            and getattr(args, "max_calls", None) is None
+            and getattr(args, "max_minutes", None) is None
+        )
+    )
+    if not args.no_banner and args.subcommand != "--version" and sys.stdout.isatty() and not wants_json:
         print_banner()
 
     if not args.subcommand:

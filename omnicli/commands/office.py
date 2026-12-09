@@ -42,13 +42,17 @@ PAGE_TEMPLATE = """<!doctype html>
   <div class="brand"><span class="logo" aria-hidden="true">🏢</span><div><h1>OmniCLI Office</h1><div id="project">Connecting to run…</div></div></div>
   <p id="goal"></p>
 </header>
-<div class="bar" aria-live="polite">
-  <span class="pill live" id="phase">Loading…</span><span class="pill" id="progress"></span><span class="pill" id="refresh">Live</span>
-  <label class="pill">Scene <select id="scene" aria-label="Scene"></select></label>
-  <div class="legend" aria-hidden="true"><span style="--c:var(--working)">working</span><span style="--c:var(--reviewing)">checking work</span><span style="--c:var(--waiting)">waiting</span><span style="--c:var(--free)">free</span><span style="--c:var(--blocked)">blocked</span></div>
-</div>
-<div class="stage-wrap"><div class="stage" id="stage"></div></div>
-<section class="roster-wrap"><h2>Who's doing what</h2><ul class="roster" id="roster" aria-live="polite"></ul></section>
+<main id="main">
+  <div class="bar">
+    <span class="pill live" id="phase" role="status" aria-live="polite">Loading…</span><span class="pill" id="progress"></span><span class="pill" id="refresh">Live</span>
+    <button type="button" class="pill ctrl-btn" id="pause-btn" aria-pressed="false">Pause</button>
+    <label class="pill" for="scene">Scene <select id="scene"></select></label>
+    <div class="legend" aria-hidden="true"><span style="--c:var(--working)">working</span><span style="--c:var(--reviewing)">checking work</span><span style="--c:var(--waiting)">waiting</span><span style="--c:var(--free)">free</span><span style="--c:var(--blocked)">blocked</span></div>
+  </div>
+  <div class="banner" id="banner" role="alert" hidden></div>
+  <div class="stage-wrap"><div class="stage" id="stage"></div></div>
+  <section class="roster-wrap" aria-labelledby="roster-heading"><h2 id="roster-heading">Who's doing what</h2><ul class="roster" id="roster"></ul></section>
+</main>
 <footer>Local view · updates every second · add <code>#demo</code> to the address to preview every state · it stops when the omnicli chat or command that started it ends</footer>
 {scripts}
 <script>OmniOffice.start();</script>
@@ -91,7 +95,13 @@ OFFICE_HTML, OFFICE_CSP = build_page_with_csp()
 
 
 def add_parser(subparsers):
-    parser = subparsers.add_parser("office", help="Open an animated local office for a team run")
+    parser = subparsers.add_parser(
+        "office",
+        help="Open an animated local office for a team run",
+        description="Serve a private, loopback-only animated dashboard following a live or saved OmniCLI team run.",
+        epilog="examples:\n  omnicli office -d ./my-app\n  omnicli office --port 0 --no-browser",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("ref", nargs="?", help="Run number, project path, name, or goal fragment")
     parser.add_argument("-d", "--dir", help="Project directory of the run")
     parser.add_argument("--port", type=int, default=8765, help="Local web port (default: 8765; 0 chooses one)")
@@ -314,7 +324,11 @@ def handler(args):
     url = page_url(server.server_address[1], key)
     print("OmniCLI Office: {}".format(url), flush=True)
     if not args.no_browser:
-        webbrowser.open(url)
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError) as ex:
+            print("Note: could not open browser automatically ({}); open the URL above directly.".format(ex),
+                  file=sys.stderr)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

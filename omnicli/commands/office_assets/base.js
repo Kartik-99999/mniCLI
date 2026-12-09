@@ -33,8 +33,8 @@
   OO.CHARACTERS = {
     claude: { name: "Claude", skin: "#e9b997", hair: "#5b3a26", hairStyle: "short", shirt: "#d97757", pants: "#3a3f4b", accessory: "glasses", number: 1 },
     codex:  { name: "Codex",  skin: "#c58b5c", hair: "#1e1e1e", hairStyle: "spiky", shirt: "#10a37f", pants: "#2d3748", accessory: "headphones", number: 7 },
-    agy:    { name: "Antigravity", skin: "#f1c8a3", hair: "#7a4a2a", hairStyle: "bun", shirt: "#4c7fe6", pants: "#374151", accessory: "none", number: 10 },
-    muse:   { name: "Muse",   skin: "#8b5a3c", hair: "#24170f", hairStyle: "long", shirt: "#8b5cf6", pants: "#1f2937", accessory: "none", number: 18 },
+    agy:    { name: "Antigravity", skin: "#f1c8a3", hair: "#7a4a2a", hairStyle: "bun", shirt: "#3568d4", pants: "#374151", accessory: "none", number: 10 },
+    muse:   { name: "Muse",   skin: "#8b5a3c", hair: "#24170f", hairStyle: "long", shirt: "#7c3aed", pants: "#1f2937", accessory: "none", number: 18 },
     human:  { name: "You",    skin: "#d9a67e", hair: "#3c2a1e", hairStyle: "cap", shirt: "#f59e0b", pants: "#334155", accessory: "none", number: 99 },
     default:{ name: "",       skin: "#d4a682", hair: "#4a3a30", hairStyle: "short", shirt: "#94a3b8", pants: "#3f4652", accessory: "none", number: 0 }
   };
@@ -60,6 +60,15 @@
     return s;
   };
 
+  function contrastInk(hex) {
+    var m = String(hex || "").match(/^#([0-9a-f]{6})$/i);
+    if (!m) return "#111827";
+    var n = parseInt(m[1], 16), r = (n >> 16) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+    function lin(v) { return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
+    var lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    return lum > 0.20 ? "#111827" : "#ffffff";
+  }
+
   /* A person standing on (0,0), about 92 units tall, facing the viewer.
      Groups: .p-body > .p-leg-l .p-leg-r .p-torso .p-arm-l .p-arm-r .p-head, plus .p-prop for scene props.
      Limbs pivot at their top edge (shoulder / hip), the head at its bottom (neck). */
@@ -72,7 +81,7 @@
     S("rect", { "class": "p-torso", x: -13, y: -62, width: 26, height: 32, rx: 9, fill: c.shirt }, body);
     if (c.number) {
       var num = S("text", { x: 0, y: -41, "text-anchor": "middle", "font-size": 11, "font-weight": 700,
-        fill: "#ffffffd0", "class": "p-number" }, body);
+        fill: contrastInk(c.shirt), "class": "p-number" }, body);
       num.textContent = String(c.number);
     }
     S("rect", { "class": "p-limb p-arm-l", x: -19, y: -60, width: 7, height: 27, rx: 3.5, fill: c.shirt }, body);
@@ -167,6 +176,8 @@
   var POSE_LABEL = { working: "working", reviewing: "checking work", waiting: "waiting", free: "free", blocked: "blocked" };
   var POSE_COLOR = { working: "var(--working)", reviewing: "var(--reviewing)", waiting: "var(--waiting)",
                      free: "var(--free)", blocked: "var(--blocked)" };
+  var POSE_INK = { working: "var(--working-ink)", reviewing: "var(--reviewing-ink)", waiting: "var(--waiting-ink)",
+                   free: "var(--free-ink)", blocked: "var(--blocked-ink)" };
   OO.POSE_LABEL = POSE_LABEL;
 
   function poseFor(a, run) {
@@ -229,7 +240,9 @@
   }
 
   // ---------------------------------------------------------------- runtime
-  var stage, svgRoot, current = null, lastModel = null, demo = /(^|#|&)demo(=|&|$)/.test(location.hash);
+  function isDemoHash() { return /(^|#|&)demo(=|&|$)/.test(location.hash); }
+  var stage, svgRoot, current = null, lastModel = null, demo = isDemoHash();
+  var paused = false, lockedStop = false, failStreak = 0, pollTimer = null, lastRosterKey = null, openDetails = {};
 
   OO.registerScene = function (scene) {
     OO.scenes[scene.id] = scene;
@@ -244,22 +257,56 @@
   function mountScene(id) {
     if (current && current.unmount) { try { current.unmount(); } catch (e) { console.error(e); } }
     stage.textContent = "";
-    svgRoot = OO.svg("svg", { viewBox: "0 0 1000 560", preserveAspectRatio: "xMidYMid meet", role: "img",
-                              "aria-label": "Animated view of the AI team" }, stage);
     current = OO.scenes[id] || OO.scenes[OO.order[0]];
+    if (!current) return;
+    svgRoot = OO.svg("svg", { viewBox: "0 0 1000 560", preserveAspectRatio: "xMidYMid meet", role: "img",
+                              "aria-label": "Animated " + (current.label || "office") + " view of the AI team" }, stage);
     try { current.mount(svgRoot, api()); } catch (e) { console.error(e); }
     if (lastModel) render(lastModel);
   }
 
   function text(id, value) { var n = document.getElementById(id); if (n) n.textContent = value; }
 
+  function setPhaseBadge(label, stateClass) {
+    var ph = document.getElementById("phase");
+    if (!ph) return;
+    ph.textContent = label;
+    ph.className = "pill" + (stateClass ? " " + stateClass : "");
+  }
+
+  function setBanner(msg, kind, showRetry) {
+    var b = document.getElementById("banner");
+    if (!b) return;
+    b.textContent = "";
+    if (!msg) { b.hidden = true; b.className = "banner"; return; }
+    b.className = "banner" + (kind === "bad" ? " is-bad" : "");
+    var span = document.createElement("span");
+    span.textContent = msg;
+    b.appendChild(span);
+    if (showRetry) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "banner-btn";
+      btn.textContent = "Retry now";
+      btn.addEventListener("click", function () { lockedStop = false; failStreak = 0; schedulePoll(true); });
+      b.appendChild(btn);
+    }
+    b.hidden = false;
+  }
+
   function renderRoster(model) {
     var ul = document.getElementById("roster");
+    var nextKey = JSON.stringify(model.agents.map(function (a) {
+      return [a.id, a.role, a.pose, a.target, a.task, a.blockers.slice(0, 2), a.latest, a.done, a.total, a.completed];
+    }));
+    if (nextKey === lastRosterKey) return;
+    lastRosterKey = nextKey;
     ul.textContent = "";
     if (!model.agents.length) { var e = document.createElement("li"); e.className = "empty"; e.textContent = "No agents yet."; ul.appendChild(e); return; }
     model.agents.forEach(function (a) {
       var li = document.createElement("li");
       li.style.setProperty("--c", POSE_COLOR[a.pose]);
+      li.style.setProperty("--c-ink", POSE_INK[a.pose] || "var(--free-ink)");
       var who = document.createElement("div"); who.className = "who";
       var nm = document.createElement("span"); nm.textContent = a.character.name + (a.role === "lead" ? " (lead)" : "");
       var ps = document.createElement("span"); ps.className = "pose"; ps.textContent = POSE_LABEL[a.pose];
@@ -275,6 +322,8 @@
       line("Progress:", a.done + "/" + a.total + " tasks done");
       if (a.completed.length) {
         var det = document.createElement("details"), sum = document.createElement("summary");
+        det.open = !!openDetails[a.id];
+        det.addEventListener("toggle", function () { openDetails[a.id] = det.open; });
         sum.textContent = "Completed work (" + a.completed.length + ")";
         det.appendChild(sum);
         a.completed.forEach(function (t) { var d = document.createElement("div"); d.textContent = t.id + " " + t.title; det.appendChild(d); });
@@ -286,10 +335,14 @@
 
   function render(model) {
     lastModel = model;
-    text("project", model.run.name + " · " + model.run.phase);
+    setBanner("", "", false);
+    text("project", [model.run.name, model.run.phase].filter(Boolean).join(" · "));
     text("goal", model.run.goal);
-    text("phase", model.run.alive ? "● RUNNING" : model.run.phase === "idle" ? "● READY · waiting for a task"
-                                  : "● " + String(model.run.phase || "stopped").toUpperCase());
+    var phText = model.run.alive ? "● RUNNING" : model.run.phase === "idle" ? "● READY · waiting for a task"
+                                 : "● " + String(model.run.phase || "stopped").toUpperCase();
+    var phCls = model.run.alive ? "live" : model.run.complete ? "is-done"
+                : model.run.phase === "failed" ? "is-bad" : model.run.phase === "stopped" ? "is-warn" : "";
+    setPhaseBadge(phText, phCls);
     var c = model.run.counts;
     text("progress", c.done + "/" + c.total + " tasks done" + (c.failed ? " · " + c.failed + " failed" : ""));
     renderRoster(model);
@@ -309,29 +362,69 @@
     }
     return officeKey;
   }
+
+  function schedulePoll(immediate) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (paused || lockedStop || document.hidden) return;
+    if (immediate) { poll(); return; }
+    var delay = demo ? 6000 : (failStreak >= 2 ? 5000 : 1000);
+    pollTimer = setTimeout(poll, delay);
+  }
+
   function poll() {
+    demo = isDemoHash();
     if (demo) {
+      lockedStop = false;
+      failStreak = 0;
       render(OO.deriveModel(demoSnapshot(demoStep++)));
       text("refresh", "Demo · step " + (((demoStep - 1) % DEMO.length) + 1) + "/" + DEMO.length);
+      schedulePoll(false);
       return;
     }
     // Scrub the access key from location.hash once captured so it does not linger in URL history.
     var key = extractAndScrubKey();
     fetch("/snapshot", { cache: "no-store", headers: { "X-OmniCLI-Key": key } }).then(function (r) {
-      if (r.status === 403) throw new Error("locked");
+      if (r.status === 403) {
+        var e403 = new Error("locked"); e403.code = 403; throw e403;
+      }
+      if (r.status === 503) {
+        var e503 = new Error("unavailable"); e503.code = 503; throw e503;
+      }
       if (!r.ok) throw new Error("Run state unavailable");
       return r.json();
     }).then(function (data) {
+      failStreak = 0;
+      lockedStop = false;
       render(OO.deriveModel(data));
       text("refresh", "Updated " + new Date().toLocaleTimeString());
+      schedulePoll(false);
     }).catch(function (e) {
-      if (e && e.message === "locked") {
-        text("phase", "● LOCKED");
-        text("project", "Open the office link printed in your terminal (it carries this view's access key).");
+      if (e && e.code === 403) {
+        lockedStop = true;
+        setPhaseBadge("● LOCKED", "is-bad");
+        text("project", "Locked — waiting for terminal access key");
+        text("progress", "");
         text("refresh", "Locked");
+        setBanner("Office view is locked. Open the full URL printed in your terminal (including #key=...), or add #demo to the URL to preview.", "bad", true);
+        return;
+      }
+      if (e && e.code === 503) {
+        failStreak = 0;
+        setPhaseBadge("● WAITING", "is-warn");
+        text("refresh", "Waiting for run");
+        setBanner("Waiting for a team run in this directory — start a run or add #demo to preview.", "warn", false);
+        schedulePoll(false);
+        return;
+      }
+      failStreak += 1;
+      if (failStreak >= 2) {
+        setPhaseBadge("● OFFLINE", "is-bad");
+        text("refresh", "Disconnected");
+        setBanner("Disconnected from local OmniCLI server. Restart `omnicli office` or `omnicli chat` to reconnect.", "bad", true);
       } else {
         text("refresh", "Connection issue · retrying");
       }
+      schedulePoll(false);
     });
   }
 
@@ -351,8 +444,30 @@
       try { localStorage.setItem("omnicliOfficeScene", pick.value); } catch (e) { /* storage blocked */ }
       mountScene(pick.value);
     });
+    var pauseBtn = document.getElementById("pause-btn");
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", function () {
+        paused = !paused;
+        pauseBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+        pauseBtn.textContent = paused ? "Resume" : "Pause";
+        if (paused) {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          text("refresh", "Paused");
+        } else {
+          lockedStop = false;
+          schedulePoll(true);
+        }
+      });
+    }
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && !paused && !lockedStop) schedulePoll(true);
+    });
+    window.addEventListener("hashchange", function () {
+      lockedStop = false;
+      failStreak = 0;
+      if (!paused) schedulePoll(true);
+    });
     mountScene(first);
-    poll();
-    setInterval(poll, demo ? 6000 : 1000);
+    schedulePoll(true);
   };
 })();
