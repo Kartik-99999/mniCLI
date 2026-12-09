@@ -133,3 +133,44 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 ### 3. Independent Review Gates
 
 - **`independent_reviewer` (`0e5f81b4`):** Static source audit **PASS** (verified non-string `"agent"` TypeError fix across `_all_agent_reliabilities`/`skill_rankings`/`score_candidates`, zero false-negative regex hint gaps in `redact_secrets`, PEP 562 lazy CLI exports + `--version`/`-h`/passthrough/`CliScanner` laziness, `os.scandir` symlink safety, and `scripts/benchmark.py` isolation/`tracemalloc` cleanup).
+
+---
+
+## M6 — Comprehensive Automated Testing & Coverage (`scripts/measure_coverage.py`, `tests/test_*.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M6-Edit)
+
+- **Command:** `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 634 tests in 51.347s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `614` prior tests + `20` M6 regression tests across `test_runtime_proc.py` (`7`), `test_context_dag_engine.py` (`4`), `test_conductor_resilience.py` (`5`), and `test_core_hardening_coverage.py` (`4`).
+
+### 2. Measured Module Coverage (`scripts/measure_coverage.py --critical-only`)
+
+- **Aggregate Coverage Across All 634 Tests:**
+  - **Critical Modules (`18` modules):** **`90.5%`** (`6,085 / 6,725` executable lines, up from **`84.9%`** baseline)
+  - **Overall (`omnicli/` package):** **`85.3%`** (`14,162 / 16,610` executable lines, up from **`83.0%`** baseline)
+- **Observed Critical Module Breakdown (Baseline -> Post-M6):**
+  - `omnicli/dag.py`: `80.7% -> 94.5%` (`225/238`)
+  - `omnicli/settings.py`: `94.4%` (`169/179`)
+  - `omnicli/storage.py`: `88.9% -> 94.4%` (`68/72`)
+  - `omnicli/context.py`: `73.4% -> 94.0%` (`205/218`)
+  - `omnicli/evals.py`: `93.3%` (`416/446`)
+  - `omnicli/engine.py`: `75.5% -> 92.1%` (`384/417`)
+  - `omnicli/conductor_tasks.py`: `91.8%` (`427/465`)
+  - `omnicli/budgets.py`: `85.5% -> 91.6%` (`76/83`)
+  - `omnicli/safecmd.py`: `91.5%` (`463/506`)
+  - `omnicli/runs.py`: `91.3%` (`136/149`)
+  - `omnicli/profiles.py`: `91.0%` (`81/89`)
+  - `omnicli/runtime_proc.py`: `73.1% -> 90.9%` (`497/547`)
+  - `omnicli/ledger.py`: `89.5% -> 90.5%` (`421/465`)
+  - `omnicli/conductor_execution.py`: `78.3% -> 90.1%` (`465/516`)
+  - `omnicli/conductor_git.py`: `80.2% -> 89.6%` (`285/318`)
+  - `omnicli/security.py`: `86.9% -> 89.3%` (`633/709`) — subprocess security helpers run in child processes outside in-process `trace`
+  - `omnicli/agents.py`: `86.4% -> 86.9%` (`498/573`)
+  - `omnicli/conductor.py`: `86.0% -> 86.5%` (`636/735`)
+
+### 3. Independent Review Gates
+
+- **`qa_engineer` (`12538f8d`):** Designed prioritized P0/P1/P2 coverage matrix mapping concrete edge/concurrency/recovery gaps cleanly without padding.
+- **`independent_reviewer` (`02e4fcef`):** Static audit **VERDICT: PASS** after resolving import-time `OMNICLI_HOME` `atexit` cleanup, deterministic stdout readiness handshake replacing fixed sleep in `test_runtime_proc.py`, `CancelToken`/`Timer` teardown, `try/finally` + `--json` stream redirection in `scripts/measure_coverage.py`, and real `execute_pool` exclusive-task anti-starvation verification.
