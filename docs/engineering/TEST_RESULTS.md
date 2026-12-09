@@ -114,3 +114,22 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 ### 3. Independent Review Gates
 
 - **`independent_reviewer` (`bf2d3c4a`):** Static source audit **PASS** (after catching and verifying resolution of in-session quota waiting `quota_down` recovery, lock-free `_pick_worker` / `_wait_for_worker`, `NaN`/`Infinity`/overflow validation in `ledger.py` & `evals.py`, `_isolate_env` credential isolation and skipping `record_quota_reset` for `eval_fake`, retry-after-policy-violation fail-closed handling, and `tests/test_evals.py` regression test coverage).
+
+---
+
+## M5 — Performance & Resource Optimization (`cli.py`, `security.py`, `ledger.py`, `_logs_parse.py`, `scripts/benchmark.py`, `tests/test_performance.py`)
+
+### 1. Full Test Suite (Unsandboxed Host Execution Post-Final-M5-Edit)
+
+- **Command:** `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools PYTHONPATH=. /Library/Developer/CommandLineTools/usr/bin/python3 -m unittest discover -s tests -p "test_*.py"`
+- **Python Version:** Python 3.9.6 (`macOS`, `arm64`)
+- **Result:** `Ran 614 tests in 48.940s` -> **`OK`** (`0` failures, `0` errors, `0` skipped)
+- **Breakdown:** `608` prior tests + `6` M5 performance/invariants regression tests (`tests/test_performance.py`).
+
+### 2. Targeted M5 Checks & Reproducible Benchmark Run
+
+- **Targeted Suite + Benchmark Smoke:** `python3 -m compileall -q omnicli scripts tests && PYTHONPATH=. python3 scripts/benchmark.py --runs 8 --json && PYTHONPATH=. python3 -m unittest tests.test_performance tests.test_skills tests.test_evals tests.test_cmd_logs tests.test_modular_architecture -v` -> **`Ran 67 tests in 6.756s -> OK`**; CLI cold start median **`20.96 ms`** (`68.87 ms` baseline), 1 MiB plain-log redaction **`35.19 ms`** (`181.06 ms` baseline), 150-file log scan **`3.98 ms`** (`29.17 ms` baseline). See [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md).
+
+### 3. Independent Review Gates
+
+- **`independent_reviewer` (`0e5f81b4`):** Static source audit **PASS** (verified non-string `"agent"` TypeError fix across `_all_agent_reliabilities`/`skill_rankings`/`score_candidates`, zero false-negative regex hint gaps in `redact_secrets`, PEP 562 lazy CLI exports + `--version`/`-h`/passthrough/`CliScanner` laziness, `os.scandir` symlink safety, and `scripts/benchmark.py` isolation/`tracemalloc` cleanup).

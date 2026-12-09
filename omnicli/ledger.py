@@ -34,6 +34,8 @@ from omnicli.paths import ledger_path, quota_resets_path, skill_outcomes_path, t
 SKILL_CATEGORIES = ("frontend", "backend", "tests", "docs", "devops", "design", "other")
 _OUTCOME_HALF_LIFE_DAYS = 30.0
 _LEDGER_HALF_LIFE_DAYS = 14.0
+_OUTCOME_DECAY_RATE = math.log(2.0) / (_OUTCOME_HALF_LIFE_DAYS * 86400.0)
+_LEDGER_DECAY_RATE = math.log(2.0) / (_LEDGER_HALF_LIFE_DAYS * 86400.0)
 
 
 def _finite_float(value: Any, default: float = 0.0, minimum: Optional[float] = None) -> float:
@@ -94,7 +96,7 @@ def read(since: float = 0.0, agent: Optional[str] = None, run_dir: Optional[str]
     out: List[Dict] = []
     for line in text.splitlines():
         line = line.strip()
-        if not line:
+        if not line or line[0] != "{":
             continue
         try:
             e = json.loads(line)
@@ -102,12 +104,12 @@ def read(since: float = 0.0, agent: Optional[str] = None, run_dir: Optional[str]
             continue
         if not isinstance(e, dict):
             continue
-        ts = _finite_float(e.get("ts", 0), default=0.0, minimum=0.0)
-        if ts < since:
-            continue
         if agent and e.get("agent") != agent:
             continue
         if run_dir and e.get("run_dir") != run_dir:
+            continue
+        ts = _finite_float(e.get("ts", 0), default=0.0, minimum=0.0)
+        if ts < since:
             continue
         out.append(e)
     return out
@@ -166,7 +168,8 @@ def task_outcomes() -> List[Dict]:
         return []
     latest = {}
     for line in text.splitlines():
-        if not line.strip():
+        line = line.strip()
+        if not line or line[0] != "{":
             continue
         try:
             item = json.loads(line)
@@ -183,17 +186,22 @@ def task_outcomes() -> List[Dict]:
     return list(latest.values())
 
 
-def _decay_weight(ts: float, now: float, half_life_days: float) -> float:
-    """Exponential time decay clamped to [0.05, 1.0] so recent evidence outweighs stale runs."""
-    ts = _finite_float(ts, default=0.0, minimum=0.0)
-    now = _finite_float(now, default=0.0, minimum=0.0)
-    if ts <= 0 or now <= ts or half_life_days <= 0:
+def _decay_weight_fast(ts: float, now: float, decay_rate: float) -> float:
+    if ts <= 0 or now <= ts or decay_rate <= 0:
         return 1.0
-    age_sec = max(0.0, now - ts)
-    weight = math.exp(-math.log(2.0) * (age_sec / (half_life_days * 86400.0)))
+    weight = math.exp(-decay_rate * (now - ts))
     if not math.isfinite(weight):
         return 0.05
-    return max(0.05, min(1.0, weight))
+    return 0.05 if weight < 0.05 else (1.0 if weight > 1.0 else weight)
+
+
+def _decay_weight(ts: float, now: float, half_life_days: float) -> float:
+    """Exponential time decay clamped to [0.05, 1.0] so recent evidence outweighs stale runs."""
+    ts_val = _finite_float(ts, default=0.0, minimum=0.0)
+    now_val = _finite_float(now, default=0.0, minimum=0.0)
+    if ts_val <= 0 or now_val <= ts_val or half_life_days <= 0:
+        return 1.0
+    return _decay_weight_fast(ts_val, now_val, math.log(2.0) / (half_life_days * 86400.0))
 
 
 def _regression_count(item: Dict) -> int:
@@ -203,50 +211,67 @@ def _regression_count(item: Dict) -> int:
     return _finite_int(raw, default=0, minimum=0)
 
 
+def _all_agent_reliabilities(entries: Iterable[Dict], current: float,
+                             agent_filter: Optional[Sequence[str]] = None) -> Dict[str, Dict]:
+    """Compute recency-weighted CLI reliability for all relevant agents in a single pass."""
+    allowed = set(agent_filter) if agent_filter is not None else None
+    acc: Dict[str, List[float]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("kind") == "eval_fake":
+            continue
+        agent = entry.get("agent")
+        if not isinstance(agent, str) or not agent or (allowed is not None and agent not in allowed):
+            continue
+        bucket = acc.get(agent)
+        if bucket is None:
+            bucket = [0, 0, 0, 0.0, 0.0, 0.0]
+            acc[agent] = bucket
+        ts = _finite_float(entry.get("ts", 0), default=0.0, minimum=0.0)
+        w = _decay_weight_fast(ts, current, _LEDGER_DECAY_RATE)
+        bucket[0] += 1
+        bucket[3] += w
+        if entry.get("ok"):
+            bucket[1] += 1
+            bucket[4] += w
+        if entry.get("timed_out"):
+            bucket[2] += 1
+            bucket[5] += w
+
+    out: Dict[str, Dict] = {}
+    for agent, b in acc.items():
+        w_calls = b[3]
+        if w_calls <= 0:
+            continue
+        calls = int(b[0])
+        ok_calls = int(b[1])
+        timed_out_calls = int(b[2])
+        bayes_ok = (b[4] + 2.5) / (w_calls + 2.5)
+        timeout_penalty = max(0.4, 1.0 - 0.35 * (b[5] / w_calls))
+        score = bayes_ok * timeout_penalty
+        if not math.isfinite(score):
+            score = 1.0
+        out[agent] = {
+            "agent": agent,
+            "calls": calls,
+            "ok_calls": ok_calls,
+            "timed_out": timed_out_calls,
+            "ok_rate": round(ok_calls / calls, 3),
+            "timeout_rate": round(timed_out_calls / calls, 3),
+            "reliability_score": round(max(0.1, min(1.0, score)), 4),
+        }
+    return out
+
+
 def agent_reliability(agent: str, entries: Optional[Iterable[Dict]] = None,
                       now: Optional[float] = None) -> Dict:
     """Recency-weighted CLI reliability and timeout penalty derived from ledger calls."""
     current = _finite_float(time.time() if now is None else now, default=time.time(), minimum=0.0)
-    rows = read(agent=agent) if entries is None else [
-        e for e in entries if isinstance(e, dict) and e.get("agent") == agent
-    ]
-    calls = 0
-    ok_calls = 0
-    timed_out_calls = 0
-    w_calls = 0.0
-    w_ok = 0.0
-    w_timeouts = 0.0
-    for entry in rows:
-        if entry.get("kind") == "eval_fake":
-            continue
-        ts = _finite_float(entry.get("ts", 0), default=0.0, minimum=0.0)
-        w = _decay_weight(ts, current, _LEDGER_HALF_LIFE_DAYS)
-        calls += 1
-        w_calls += w
-        if entry.get("ok"):
-            ok_calls += 1
-            w_ok += w
-        if entry.get("timed_out"):
-            timed_out_calls += 1
-            w_timeouts += w
-    if w_calls <= 0:
-        return {"agent": agent, "calls": 0, "ok_calls": 0, "timed_out": 0,
-                "ok_rate": 1.0, "timeout_rate": 0.0, "reliability_score": 1.0}
-    bayes_ok = (w_ok + 2.5) / (w_calls + 2.5)
-    timeout_rate_w = w_timeouts / w_calls
-    timeout_penalty = max(0.4, 1.0 - 0.35 * timeout_rate_w)
-    score = bayes_ok * timeout_penalty
-    if not math.isfinite(score):
-        score = 1.0
-    return {
-        "agent": agent,
-        "calls": calls,
-        "ok_calls": ok_calls,
-        "timed_out": timed_out_calls,
-        "ok_rate": round(ok_calls / calls, 3),
-        "timeout_rate": round(timed_out_calls / calls, 3),
-        "reliability_score": round(max(0.1, min(1.0, score)), 4),
-    }
+    rows = read(agent=agent) if entries is None else entries
+    summary = _all_agent_reliabilities(rows, current, agent_filter=(agent,))
+    if agent in summary:
+        return summary[agent]
+    return {"agent": agent, "calls": 0, "ok_calls": 0, "timed_out": 0,
+            "ok_rate": 1.0, "timeout_rate": 0.0, "reliability_score": 1.0}
 
 
 def _compute_evidence_score(w_tasks: float, w_first_try: float, w_done: float,
@@ -281,8 +306,8 @@ def skill_rankings(min_tasks: int = 1, now: Optional[float] = None,
         if not isinstance(item, dict):
             continue
         category = str(item.get("category", "other") or "other")
-        agent = str(item.get("agent", "") or "")
-        if category not in SKILL_CATEGORIES or not agent:
+        agent = item.get("agent")
+        if not isinstance(agent, str) or not agent or category not in SKILL_CATEGORIES:
             continue
         group = groups.setdefault((category, agent), {
             "category": category, "agent": agent, "tasks": 0, "first_try": 0,
@@ -291,7 +316,7 @@ def skill_rankings(min_tasks: int = 1, now: Optional[float] = None,
             "w_revisions": 0.0, "w_regressions": 0.0,
         })
         ts = _finite_float(item.get("ts", 0), default=0.0, minimum=0.0)
-        w = _decay_weight(ts, current, _OUTCOME_HALF_LIFE_DAYS)
+        w = _decay_weight_fast(ts, current, _OUTCOME_DECAY_RATE)
         first_try = int(bool(item.get("approved_first_try")))
         status = str(item.get("status", "") or "").lower()
         done = 1 if (status == "done" or first_try) else 0
@@ -312,16 +337,14 @@ def skill_rankings(min_tasks: int = 1, now: Optional[float] = None,
         group["w_revisions"] += w * rev
         group["w_regressions"] += w * reg
 
-    rel_cache: Dict[str, float] = {}
+    rel_map = _all_agent_reliabilities(ledger_rows, current)
     rows = []
     for group in groups.values():
         if group["tasks"] < min_tasks:
             continue
         agent = group["agent"]
-        if agent not in rel_cache:
-            rel_cache[agent] = agent_reliability(agent, entries=ledger_rows, now=current)["reliability_score"]
         count = group["tasks"]
-        rel = rel_cache[agent]
+        rel = rel_map[agent]["reliability_score"] if agent in rel_map else 1.0
         evidence_score = _compute_evidence_score(
             group["w_tasks"], group["w_first_try"], group["w_done"],
             group["w_revisions"], group["w_regressions"], rel,
@@ -373,18 +396,19 @@ def score_candidates(candidates: Sequence[str], category: str = "other",
     """
     current = _finite_float(time.time() if now is None else now, default=time.time(), minimum=0.0)
     cat = category if category in SKILL_CATEGORIES else "other"
-    outcome_rows = task_outcomes() if outcomes is None else list(outcomes)
-    ledger_rows = read() if ledger_entries is None else list(ledger_entries)
+    cand_set = set(candidates)
+    outcome_rows = task_outcomes() if outcomes is None else outcomes
+    ledger_rows = read() if ledger_entries is None else ledger_entries
     by_agent: Dict[str, Dict[str, float]] = {}
     for item in outcome_rows:
         if not isinstance(item, dict):
             continue
-        agent = str(item.get("agent", "") or "")
-        if not agent or agent not in candidates:
+        agent = item.get("agent")
+        if not isinstance(agent, str) or not agent or agent not in cand_set:
             continue
         item_cat = str(item.get("category", "other") or "other")
         ts = _finite_float(item.get("ts", 0), default=0.0, minimum=0.0)
-        w = _decay_weight(ts, current, _OUTCOME_HALF_LIFE_DAYS)
+        w = _decay_weight_fast(ts, current, _OUTCOME_DECAY_RATE)
         first_try = int(bool(item.get("approved_first_try")))
         status = str(item.get("status", "") or "").lower()
         done = 1 if (status == "done" or first_try) else 0
@@ -408,16 +432,17 @@ def score_candidates(candidates: Sequence[str], category: str = "other",
             acc["cat_rev"] += w * rev
             acc["cat_reg"] += w * reg
 
+    rel_map = _all_agent_reliabilities(ledger_rows, current, agent_filter=candidates)
     scored = []
     for idx, agent in enumerate(candidates):
-        rel_info = agent_reliability(agent, entries=ledger_rows, now=current)
+        rel_score = rel_map[agent]["reliability_score"] if agent in rel_map else 1.0
         acc = by_agent.get(agent)
         if not acc:
-            score = _compute_evidence_score(0.0, 0.0, 0.0, 0.0, 0.0, rel_info["reliability_score"])
+            score = _compute_evidence_score(0.0, 0.0, 0.0, 0.0, 0.0, rel_score)
             scored.append({
                 "agent": agent, "category": cat, "score": score,
                 "category_tasks": 0, "total_tasks": 0,
-                "reliability_score": rel_info["reliability_score"], "_idx": idx,
+                "reliability_score": rel_score, "_idx": idx,
             })
             continue
         cross_weight = max(0.0, 0.35 * max(0.0, 1.0 - acc["cat_n"] / 3.0))
@@ -431,14 +456,14 @@ def score_candidates(candidates: Sequence[str], category: str = "other",
         w_done = acc["cat_done"] + cross_weight * other_done
         w_rev = acc["cat_rev"] + cross_weight * other_rev
         w_reg = acc["cat_reg"] + cross_weight * other_reg
-        score = _compute_evidence_score(w_tasks, w_first, w_done, w_rev, w_reg, rel_info["reliability_score"])
+        score = _compute_evidence_score(w_tasks, w_first, w_done, w_rev, w_reg, rel_score)
         scored.append({
             "agent": agent,
             "category": cat,
             "score": score,
             "category_tasks": int(acc["cat_n"]),
             "total_tasks": int(acc["all_n"]),
-            "reliability_score": rel_info["reliability_score"],
+            "reliability_score": rel_score,
             "_idx": idx,
         })
     scored.sort(key=lambda row: (-row["score"], row["_idx"]))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -133,35 +134,34 @@ def collect_entries(logs_dir: Path, state: Optional[Dict] = None,
                     known_agents: Optional[Sequence[str]] = None) -> List[Dict]:
     """One entry per log stem (output + prompt + stderr siblings), oldest first."""
     logs_dir = Path(logs_dir)
-    if not logs_dir.is_dir():
+    if logs_dir.is_symlink() or not logs_dir.is_dir():
         return []
     if known_agents is None:
         known_agents = known_agent_names(state)
     known_tasks = [str(t["id"]) for t in state_tasks(state)]
 
-    groups: Dict[str, Dict[str, Path]] = {}
+    groups: Dict[str, Dict[str, Tuple[Path, os.stat_result]]] = {}
     try:
-        children = list(logs_dir.iterdir())
+        with os.scandir(logs_dir) as it:
+            for entry in it:
+                split = split_log_filename(entry.name)
+                if not split:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                groups.setdefault(split[0], {})[split[1]] = (Path(entry.path), st)
     except OSError:
         return []
-    for f in children:
-        if not security.is_within(logs_dir, f, reject_symlinks=True) or not f.is_file():
-            continue
-        split = split_log_filename(f.name)
-        if split:
-            groups.setdefault(split[0], {})[split[1]] = f
 
     entries = []
     for stem, files in groups.items():
         info = parse_log_stem(stem, known_agents, known_tasks)
-        stats = {}
-        for stream, f in files.items():
-            try:
-                stats[stream] = f.stat()
-            except OSError:
-                pass
-        mtimes = [s.st_mtime for s in stats.values()]
-        started = stats["prompt"].st_mtime if "prompt" in stats else (min(mtimes) if mtimes else 0.0)
+        mtimes = [st.st_mtime for _, st in files.values()]
+        started = files["prompt"][1].st_mtime if "prompt" in files else (min(mtimes) if mtimes else 0.0)
         if info["role"] == "lead":
             kind = "lead:" + (info["lead_kind"] or "?")
         else:
@@ -169,8 +169,8 @@ def collect_entries(logs_dir: Path, state: Optional[Dict] = None,
         e = {"stem": stem, "kind": kind}
         e.update(info)
         for stream in STREAMS:
-            e[stream] = str(files[stream]) if stream in stats else None
-        e["sizes"] = {s: (stats[s].st_size if s in stats else None) for s in STREAMS}
+            e[stream] = str(files[stream][0]) if stream in files else None
+        e["sizes"] = {s: (files[s][1].st_size if s in files else None) for s in STREAMS}
         e["size"] = e["sizes"]["output"] or 0
         e["started"] = started
         e["modified"] = max(mtimes) if mtimes else 0.0

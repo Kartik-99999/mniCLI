@@ -182,7 +182,7 @@ _AUTH_HDR_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})")
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])([\"']?)([A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|"
+    r"(?i)(?<![A-Za-z0-9_-])([\"']?)([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|access[_-]?token|"
     r"api[_-]?token|id[_-]?token|bot[_-]?token|private[_-]?token|secret(?:_?key)?|auth[_-]?token|"
     r"refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|password|passwd|"
     r"credential|session[_-]?id|cookie|database_url|bearer_token)[A-Za-z0-9_-]*)\1"
@@ -204,7 +204,10 @@ _POSIX_PATH_RE = re.compile(
     r"|[A-Za-z]:\\Users\\[^\s'\"`)<>]+"
     r")"
 )
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/(?:[^\s'\"`)<>]*)")
 
+_KV_HINT_TOKENS = ("key", "token", "secret", "pass", "credential", "session", "cookie", "database_url")
+_CLI_FLAG_HINT_TOKENS = ("token", "key", "secret", "pass")
 _SAFE_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _SAFE_READ_MODE_MAX = 0o600
 
@@ -678,18 +681,25 @@ def redact_secrets(
     s = str(text)
     if not s:
         return ""
-    s = _PEM_RE.sub("<redacted>", s)
-    s = _WEBHOOK_RE.sub("<redacted>", s)
-    s = _CRED_URI_RE.sub(r"\1<redacted>@", s)
+    low = s.lower()
+    if "PRIVATE KEY" in s:
+        s = _PEM_RE.sub("<redacted>", s)
+    if "://" in s:
+        s = _WEBHOOK_RE.sub("<redacted>", s)
+        if "@" in s:
+            s = _CRED_URI_RE.sub(r"\1<redacted>@", s)
     s = _PREF_SECRET_RE.sub("<redacted>", s)
+
     def _auth_repl(m: re.Match) -> str:
         q_k, hdr, q_v, val = m.group(1), m.group(2), m.group(3), m.group(4)
         if "<redacted>" in val:
             return m.group(0)
         return f"{q_k}{hdr}{q_k}: {q_v}<redacted>{q_v}"
 
-    s = _AUTH_HDR_RE.sub(_auth_repl, s)
-    s = _BEARER_RE.sub(r"\1 <redacted>", s)
+    if ":" in s and ("authorization" in low or "x-omnicli-key" in low):
+        s = _AUTH_HDR_RE.sub(_auth_repl, s)
+    if "bearer" in low or "basic" in low:
+        s = _BEARER_RE.sub(r"\1 <redacted>", s)
 
     def _kv_repl(m: re.Match) -> str:
         quote_k, key_name, sep, val = m.group(1), m.group(2), m.group(3), m.group(4)
@@ -702,7 +712,9 @@ def redact_secrets(
             return f"{key_part}{sep}'<redacted>'"
         return f"{key_part}{sep}<redacted>"
 
-    s = _KV_SECRET_RE.sub(_kv_repl, s)
+    if ("=" in s or ":" in s) and any(tok in low for tok in _KV_HINT_TOKENS):
+        s = _KV_SECRET_RE.sub(_kv_repl, s)
+
     def _cli_repl(m: re.Match) -> str:
         val = m.group(3)
         if "<redacted>" in val:
@@ -713,11 +725,14 @@ def redact_secrets(
             return f"{m.group(1)}{m.group(2)}'<redacted>'"
         return f"{m.group(1)}{m.group(2)}<redacted>"
 
-    s = _CLI_FLAG_SECRET_RE.sub(_cli_repl, s)
+    if "--" in s and any(tok in low for tok in _CLI_FLAG_HINT_TOKENS):
+        s = _CLI_FLAG_SECRET_RE.sub(_cli_repl, s)
     if redact_paths:
-        s = _POSIX_PATH_RE.sub("<path>", s)
-        s = re.sub(r"(?<![A-Za-z0-9_])~/(?:[^\s'\"`)<>]*)", "<path>", s)
-    if redact_emails:
+        if "/" in s or "\\" in s:
+            s = _POSIX_PATH_RE.sub("<path>", s)
+        if "~/" in s:
+            s = _TILDE_PATH_RE.sub("<path>", s)
+    if redact_emails and "@" in s:
         s = _EMAIL_RE.sub("<email>", s)
     if redact_high_entropy:
         s = _HIGH_ENTROPY_RE.sub("<redacted>", s)

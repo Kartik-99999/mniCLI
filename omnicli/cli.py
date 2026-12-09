@@ -3,20 +3,17 @@ Command Line Interface for OmniCLI: The Universal CLI Orchestrator.
 Connects all command-line tools on the device to complete projects from a single command.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from omnicli import __version__
-from omnicli.engine import ExecutionEngine
-from omnicli.models import Pipeline, Step
-from omnicli.planner import ProjectPlanner
-from omnicli.recipes import RecipeManager
-from omnicli.scanner import CliScanner
 from omnicli.ui import (
     BADGE_INFO,
     BADGE_SUCCESS,
@@ -32,6 +29,33 @@ from omnicli.ui import (
     print_panel,
     print_table,
 )
+
+if TYPE_CHECKING:
+    from omnicli.engine import ExecutionEngine
+    from omnicli.models import Pipeline, Step
+    from omnicli.planner import ProjectPlanner
+    from omnicli.recipes import RecipeManager
+    from omnicli.scanner import CliScanner
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve heavy orchestration symbols so CLI startup stays fast."""
+    if name == "ExecutionEngine":
+        from omnicli.engine import ExecutionEngine
+        return ExecutionEngine
+    if name in ("Pipeline", "Step"):
+        from omnicli import models
+        return getattr(models, name)
+    if name == "ProjectPlanner":
+        from omnicli.planner import ProjectPlanner
+        return ProjectPlanner
+    if name == "RecipeManager":
+        from omnicli.recipes import RecipeManager
+        return RecipeManager
+    if name == "CliScanner":
+        from omnicli.scanner import CliScanner
+        return CliScanner
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def handle_scan(args, scanner: CliScanner):
@@ -85,6 +109,8 @@ def handle_project(args, scanner: CliScanner):
     target_dir = getattr(args, "dir", None) or os.getcwd()
     auto_approve = getattr(args, "yes", False)
 
+    from omnicli.planner import ProjectPlanner
+
     print(f"\n{BADGE_INFO} Analyzing single project command: {c_bold(c_cyan(repr(intent)))}")
     planner = ProjectPlanner(scanner=scanner)
     pipeline = planner.plan_project_intent(intent, project_name=project_name, target_dir=target_dir)
@@ -119,6 +145,8 @@ def handle_project(args, scanner: CliScanner):
             print(f"\n{BADGE_INFO} Execution cancelled.")
             return 0
 
+    from omnicli.engine import ExecutionEngine
+
     engine = ExecutionEngine(scanner=scanner)
     result = engine.run(pipeline, working_dir=pipeline.working_dir or target_dir, parallel=getattr(args, "parallel", False))
     return 0 if result.success else 1
@@ -126,6 +154,9 @@ def handle_project(args, scanner: CliScanner):
 
 def handle_chain(args, scanner: CliScanner):
     """Runs commands in sequential order passing outputs dynamically."""
+    from omnicli.engine import ExecutionEngine
+    from omnicli.planner import ProjectPlanner
+
     chain_parts = args.commands
     # Join if multiple
     chain_str = " ".join(chain_parts) if isinstance(chain_parts, list) else str(chain_parts)
@@ -307,6 +338,9 @@ def _load_toml(content: str) -> Dict[str, Any]:
 
 def handle_run(args, scanner: CliScanner):
     """Runs a pipeline definition file (JSON/TOML)."""
+    from omnicli.engine import ExecutionEngine
+    from omnicli.models import Pipeline
+
     file_path = Path(args.file).resolve()
     if not file_path.exists():
         print(f"{c_red('Error:')} Pipeline file not found: {file_path}")
@@ -333,6 +367,8 @@ def handle_run(args, scanner: CliScanner):
 
 def handle_recipe(args, scanner: CliScanner):
     """Manages project recipes."""
+    from omnicli.recipes import RecipeManager
+
     rm = RecipeManager()
     action = args.recipe_action
 
@@ -359,6 +395,8 @@ def handle_recipe(args, scanner: CliScanner):
             return 1
 
         print(f"\n{BADGE_INFO} Running recipe: {c_bold(c_cyan(pipeline.name))}")
+        from omnicli.engine import ExecutionEngine
+
         engine = ExecutionEngine(scanner=scanner)
         result = engine.run(pipeline, working_dir=args.dir, parallel=getattr(args, "parallel", False))
         return 0 if result.success else 1
@@ -474,12 +512,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"{c_red('Unknown command:')} {first_token}. Did you mean: omnicli {guess[0]}"
                           + (" " + " ".join(args_list[1:]) if args_list[1:] else ""))
                     return 2
+            from omnicli.scanner import CliScanner
+
             scanner = CliScanner()
             if "->" in " ".join(args_list):
                 return handle_chain(argparse.Namespace(commands=args_list), scanner)
             else:
                 import shlex
                 from omnicli import security as _sec
+                from omnicli.engine import ExecutionEngine
+                from omnicli.models import Pipeline, Step
 
                 full_cmd = " ".join(shlex.quote(a) for a in args_list)
                 step_id = f"run_{_sec.sanitize_id_token(first_token, fallback='cmd')}"
@@ -499,6 +541,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 res = engine.run(pipe)
                 return 0 if res.success else (res.step_results.get(step_id).exit_code if res.step_results else 1)
+
+    if "--version" in args_list and all(a in ("--version", "--no-banner") for a in args_list):
+        print(f"omnicli v{__version__}")
+        return 0
 
     parser = argparse.ArgumentParser(
         prog="omnicli",
@@ -596,21 +642,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return 0
 
-    scanner = CliScanner()
-
-    # Route subcommands (including aliases)
+    # Route subcommands (including aliases); only instantiate CliScanner when needed.
     sub = args.subcommand
-    if sub in ["project", "plan", "start"]:
-        return handle_project(args, scanner)
-    elif sub in ["chain", "pipe"]:
-        return handle_chain(args, scanner)
-    elif sub in ["scan", "inventory", "list-clis"]:
-        return handle_scan(args, scanner)
-    elif sub in ["run", "exec"]:
-        return handle_run(args, scanner)
-    elif sub == "recipe":
-        return handle_recipe(args, scanner)
-    elif sub in ["team", "crew", "conduct"]:
+    if sub in ["project", "plan", "start", "chain", "pipe", "scan", "inventory", "list-clis",
+               "run", "exec", "recipe", "team", "crew", "conduct"]:
+        from omnicli.scanner import CliScanner
+
+        scanner = CliScanner()
+        if sub in ["project", "plan", "start"]:
+            return handle_project(args, scanner)
+        elif sub in ["chain", "pipe"]:
+            return handle_chain(args, scanner)
+        elif sub in ["scan", "inventory", "list-clis"]:
+            return handle_scan(args, scanner)
+        elif sub in ["run", "exec"]:
+            return handle_run(args, scanner)
+        elif sub == "recipe":
+            return handle_recipe(args, scanner)
         return handle_team(args, scanner)
     elif getattr(args, "func", None) is not None:
         return int(args.func(args) or 0)
