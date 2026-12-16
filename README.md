@@ -1,6 +1,16 @@
 # OmniCLI
 
-OmniCLI brings AI coding CLIs together to plan, build, verify, and review a project as a team. Its chat mode gives you a conversational way to work with that team, while `omnicli team` starts a run directly from the terminal.
+Run Claude Code, Codex, and other AI coding CLIs as one team. Split work into tasks, isolate workers in Git worktrees, review each diff, and see which checks passed before calling the work done.
+
+## Try it without an AI account
+
+```bash
+git clone https://github.com/Kartik-99999/mniCLI.git
+cd mniCLI
+python3 -m omnicli eval --simulate-routing --no-save
+```
+
+This runs five simulated routing scenarios without calling a model or saving results. It does not start coding workers. For a live run, see **Quick Start** below and bring a configured coding CLI.
 
 ![OmniCLI chat mode](docs/chat.png)
 
