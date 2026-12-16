@@ -122,10 +122,18 @@ def ask_lead_request(
             reset_text = "soon"
         host.say(f"{BADGE_WARN} All available leads are at a usage cap; waiting for {reset_text}.")
         while not host.stopping and time.time() < reset_at:
+            budget_reason = host._budget_hit()
+            budget_end = host._budget_end()
+            if budget_reason or (budget_end is not None and reset_at >= budget_end):
+                return None
             delay = max(0.0, reset_at - time.time())
             if delay <= 0:
                 break
+            if budget_end is not None:
+                delay = min(delay, max(0.0, budget_end - time.time()))
             time.sleep(min(30.0, delay))
+            if host._budget_hit():
+                return None
             refreshed = ledger.active_quota_resets()
             with host.lock:
                 for agent_name, entry in refreshed.items():
@@ -141,7 +149,7 @@ def ask_lead_request(
                         continue
                     if math.isfinite(new_at) and (not math.isfinite(old_at) or new_at >= old_at):
                         host.quota_resets[agent_name] = entry
-        if not host.stopping:
+        if not host.stopping and not host._budget_hit():
             return host.ask_lead(kind, prompt, required_key, exclude_vendor=exclude_vendor,
                                  workspace=workspace, validate=validate)
     return None
@@ -194,8 +202,8 @@ def run_verify_cmd(host, t: Task, cwd: Optional[Path] = None) -> Optional[Tuple[
         host.say(f"{BADGE_WARN} {t.id}: not running check `{t.verify}`: it {why}")
         return None
     try:
-        # strict: the checked argvs run WITHOUT a shell; on macOS each process is sandboxed
-        code, out = run_verify_command(t.verify, run_dir, env=ag.agent_env(), timeout=600,
+        # strict: checked argvs run WITHOUT a shell under OS sandboxing (macOS sandbox-exec / Linux bwrap)
+        code, out = run_verify_command(t.verify, run_dir, env=ag.agent_env({"_isolate_env": True}), timeout=600,
                                        policy=_settings.get("verify_policy"),
                                        sandbox=bool(_settings.get("verify_sandbox")))
         out = out.strip()
@@ -379,12 +387,14 @@ def execute_task(host, t: Task) -> None:
     """Execute one task through worker runs, red-team, verification, review, and checkpointing."""
     start = time.time()
     workspace = host._task_workspace(t)
-    finished = [task for task in host.tasks if task.status in ("done", "failed") and task.id != t.id]
+    with host.lock:
+        finished = [task for task in host.tasks if task.status in ("done", "failed") and task.id != t.id]
     linked_checks = workflows.interaction_commands(host.workflows, finished)
     previous = [cmd for cmd in linked_checks if cmd != t.verify]
     if t.passing_workflow_checks is None:
         issues = host.workflow_issues(previous, workspace)
-        t.passing_workflow_checks = [cmd for cmd in previous if cmd not in issues]
+        with host.lock:
+            t.passing_workflow_checks = [cmd for cmd in previous if cmd not in issues]
         if previous:
             host.save_state()
     interaction = t.verify in linked_checks or bool(workflows.interaction_commands(host.workflows, [t]))
@@ -406,8 +416,10 @@ def execute_task(host, t: Task) -> None:
         if host.stopping:
             return
         if agent is None:
-            agent = host._wait_for_worker(category=t.category)
-            if agent:
+            with host.lock:
+                host.running.pop(t.id, None)
+            agent = host._wait_for_worker(exclude=tried, category=t.category)
+            if agent and agent not in tried:
                 host.say(f"{BADGE_INFO} {t.id} resumed with {c_cyan(agent)} after its quota reset")
                 continue
             with host.lock:
@@ -511,8 +523,10 @@ def execute_task(host, t: Task) -> None:
                 + "\n".join("- " + path for path in outside[:50]))
 
         issues = host.workflow_issues(previous, workspace)
-        regressions = {cmd: reason for cmd, reason in issues.items() if cmd in t.passing_workflow_checks}
-        t.passing_workflow_checks = [cmd for cmd in previous if cmd not in issues or cmd in regressions]
+        with host.lock:
+            prev_passing = list(t.passing_workflow_checks or [])
+            regressions = {cmd: reason for cmd, reason in issues.items() if cmd in prev_passing}
+            t.passing_workflow_checks = [cmd for cmd in previous if cmd not in issues or cmd in regressions]
         behavior_problem = workflows.check_problem(t.verify, verify) if interaction else ""
         if regressions or behavior_problem:
             details = ["Previously passed `{}`, now {}.".format(cmd, reason)
@@ -523,6 +537,10 @@ def execute_task(host, t: Task) -> None:
             verdict = {"verdict": "revise", "summary": first_line(summary),
                        "feedback": "Repair the implementation and keep the acceptance checks intact.\n"
                                    + "\n".join(details)}
+        elif verify is None and t.verify:
+            verdict = {"verdict": "revise", "summary": first_line(summary),
+                       "feedback": f"Verification command `{t.verify}` could not run (`verify_policy` or missing target file/module). "
+                                   "Ensure the test target exists in the workspace."}
         elif not verify_passed(verify):
             verdict = {"verdict": "revise", "summary": first_line(summary),
                        "feedback": f"Repair the behavior behind `{t.verify}` (exit {verify[0]}). "
@@ -580,6 +598,8 @@ def execute_task(host, t: Task) -> None:
         with host.lock:
             t.attempts.append(attempt)
 
+        if host.stopping:
+            return
         if approved or revision >= host.cfg.retries:
             with host.lock:
                 t.agent_used = agent
@@ -593,20 +613,27 @@ def execute_task(host, t: Task) -> None:
                                           "`git diff` / `git status`): " + ", ".join(outside[:20]))
                 t.duration_sec = time.time() - start
             if approved:
+                if host.stopping:
+                    return
                 if workspace != host.dir:
-                    t.commit = host._checkpoint_workspace(t, workspace, scope)
+                    commit_sha = host._checkpoint_workspace(t, workspace, scope)
                 else:
-                    t.commit = host.checkpoint(t, scope)
+                    commit_sha = host.checkpoint(t, scope)
                 with host.lock:
+                    t.commit = commit_sha
+                    if host.stopping:
+                        return
                     t.status = "done"
                 if workspace != host.dir:
                     host._remove_task_workspace(t)
                 extra = c_dim(f" ({t.review_note})") if t.review_note else ""
                 host.say(f"{BADGE_SUCCESS} {c_bold(t.id)} {t.title} - by {c_cyan(agent)}"
-                         f"{c_dim(' @' + t.commit) if t.commit else ''}{extra}")
+                         f"{c_dim(' @' + commit_sha) if commit_sha else ''}{extra}")
             else:
                 if workspace == host.dir:
-                    t.commit = host.checkpoint(t, scope, "[needs work]")
+                    commit_sha = host.checkpoint(t, scope, "[needs work]")
+                    with host.lock:
+                        t.commit = commit_sha
                 host.say(f"{BADGE_FAILED} {c_bold(t.id)} {t.title}: {t.review_note}")
             return
 

@@ -21,7 +21,6 @@ Record fields:
   pid            int    process id while phase == "running", else 0
 """
 
-import json
 import os
 import threading
 import time

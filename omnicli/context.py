@@ -102,12 +102,18 @@ class ExecutionContext:
         if not tokens or tokens[0] in _SHELL_BUILTINS or "=" in tokens[0]:
             return None
         out: List[str] = []
-        for tok in tokens:
+        for idx, tok in enumerate(tokens):
             restored = tok
+            contains_tpl = False
             for k, v in placeholders.items():
                 if k in restored:
+                    contains_tpl = True
                     restored = restored.replace(k, v)
-            out.append(self.render_template(restored, prev_step_id=prev_step_id))
+            rendered = self.render_template(restored, prev_step_id=prev_step_id)
+            if idx == 0 and contains_tpl:
+                # Never allow dynamic {prev}/template output to determine the executed binary
+                return None
+            out.append(rendered)
         return out
 
     def render_shell_with_env(
@@ -119,11 +125,23 @@ class ExecutionContext:
         extra_env: Dict[str, str] = {}
         out_parts: List[str] = []
         quote = ""
+        in_comment = False
         i = 0
         n = len(text)
         while i < n:
             ch = text[i]
+            if in_comment:
+                out_parts.append(ch)
+                if ch == "\n":
+                    in_comment = False
+                i += 1
+                continue
             if quote == "":
+                if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in (";", "|", "&")):
+                    in_comment = True
+                    out_parts.append(ch)
+                    i += 1
+                    continue
                 if ch == "\\" and i + 1 < n:
                     out_parts.append(text[i : i + 2])
                     i += 2

@@ -8,8 +8,10 @@ OmniCLI orchestrates multiple AI coding CLIs alongside project build/test comman
 
 1. **OS-Enforced Verification Sandbox (`verify_sandbox=true`, default):**
    - `safecmd` parses verification commands once (without `/bin/sh`) into an explicit AST and validates allowed executables, flags, and project-contained paths.
-   - Because build/test runners (`pytest`, `unittest`, `node --test`, `npm test`, `cargo test`) inherently run project code, `verify_sandbox=true` executes verification inside an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` `bwrap` on Linux).
-   - **Fail-Closed Guarantee:** If `verify_sandbox=true` and no supported OS sandbox is active on the current host, verification commands refuse to execute (`exit 126`) rather than silently running unsandboxed. Users operating inside an external container/VM may explicitly opt out via `omnicli config set verify_sandbox false`.
+   - Because build/test runners (`pytest`, `unittest`, `node --test`, `npm test`, `cargo test`) inherently run project code, `verify_sandbox=true` executes verification inside an OS sandbox:
+     - **macOS (`sandbox-exec`):** denies outbound network access, denies writes outside the project and temporary/cache directories, blocks home credential subpaths, `.omnicli`, and `.cargo/config.toml`, and blocks execution of dangerous host tools (`security`, `osascript`, `curl`, `ssh`, `git`, etc.).
+     - **Linux (`bubblewrap` `bwrap`):** runs with `--unshare-all --die-with-parent`, an ephemeral `--tmpfs $HOME`, read-only `/` with known credential dotfile literals masked via `/dev/null`, and `.git`/`.omnicli` remounted read-only inside the project.
+   - **Fail-Closed Guarantee & Scope Boundary:** If `verify_sandbox=true` and no supported OS sandbox is active on the current host, verification commands refuse to execute (`exit 126`) rather than silently running unsandboxed. Users operating inside an external container/VM may explicitly opt out via `omnicli config set verify_sandbox false`. OS verification sandboxing is strong defense-in-depth rather than hypervisor/VM isolation; external AI CLIs themselves run under each provider's native sandboxing flags rather than `sandbox-exec`/`bwrap`.
 
 2. **Isolated Child Environments:**
    - External AI CLIs, verification commands, git subprocesses, and pipeline steps run with an allowlisted environment (`omnicli.security.filtered_env()`).

@@ -23,7 +23,7 @@ TOKEN_NOTE = ("Token counts are estimates (characters / 4) from the OmniCLI usag
               "AI CLIs don't report exact usage.")
 
 _MD_HTML_RE = re.compile(r"<(?=[A-Za-z/!])")
-_MD_BAD_LINK_RE = re.compile(r"\]\s*\(\s*(?:javascript|vbscript|data)\s*:", re.IGNORECASE)
+_MD_BAD_LINK_RE = re.compile(r"\]\s*(?:\(\s*|\:\s*)(?:javascript|vbscript|data)\s*:", re.IGNORECASE)
 
 
 class ExportError(Exception):

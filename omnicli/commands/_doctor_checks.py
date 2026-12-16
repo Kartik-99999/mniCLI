@@ -11,7 +11,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -366,11 +365,18 @@ def check_agents_config() -> List[Check]:
     for name, override in overrides.items():
         if name in disabled:
             continue
+        cleaned, val_warnings = security.validate_agent_override(name, override)
+        if cleaned is None:
+            out.append(Check(FAIL, f"agent {name}", "; ".join(val_warnings) or "unsafe override",
+                             f"fix or remove {name!r} in {shown}"))
+            continue
+        for w in val_warnings:
+            out.append(Check(WARN, f"agent {name}", w, f"review override in {shown}"))
         custom = name not in ag.BUILTIN_AGENTS
-        if not custom and "bin" not in override:
+        if not custom and "bin" not in cleaned:
             continue
         base = ag.BUILTIN_AGENTS.get(name, {"name": name, "bin": name})
-        spec = dict(base, **override)
+        spec = dict(base, **cleaned)
         if not ag.resolve_bin(spec):
             kind = "custom agent" if custom else "\"bin\" override"
             out.append(Check(WARN, f"agent {name}", f"{kind}: '{spec.get('bin')}' was not found",
@@ -458,10 +464,10 @@ def check_settings(specs: Dict[str, Dict]) -> List[Check]:
 # --------------------------------------------------------------------------- AI agents
 
 def _agent_version(binary: str) -> str:
-    code, out, err = _hook("_capture", _capture)([binary, "--version"], VERSION_TIMEOUT, env=ag.agent_env())
+    code, out, err = _hook("_capture", _capture)([binary, "--version"], VERSION_TIMEOUT, env=ag.agent_env({"_isolate_env": True}))
     if code is None:
         return "--version timed out"
-    return _first_line(out, err, limit=40) if code == 0 else ""
+    return security.sanitize_terminal_text(_first_line(out, err, limit=40)) if code == 0 else ""
 
 
 def _versions(binaries: Dict[str, str]) -> Dict[str, str]:

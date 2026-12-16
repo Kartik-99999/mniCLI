@@ -36,6 +36,8 @@ DANGEROUS_ADAPTER_FLAGS: Tuple[str, ...] = (
     "--dangerously-bypass-approvals-and-sandbox",
     "--trust-all-tools",
     "--allow-all",
+    "--full-auto",
+    "danger-full-access",
 )
 
 DANGEROUS_ENV_VARS: frozenset = frozenset({
@@ -53,22 +55,53 @@ DANGEROUS_ENV_VARS: frozenset = frozenset({
     "PYTHONHOME",
     "PYTHONINSPECT",
     "PYTHONUSERBASE",
+    "PYTHONBREAKPOINT",
     "NODE_OPTIONS",
     "RUBYOPT",
     "RUBYLIB",
     "PERL5OPT",
     "PERL5LIB",
+    "PERL5DB",
     "JAVA_TOOL_OPTIONS",
     "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "MAVEN_OPTS",
+    "GRADLE_OPTS",
+    "DOTNET_STARTUP_HOOKS",
+    "CORECLR_ENABLE_PROFILING",
+    "CORECLR_PROFILER_PATH",
+    "GOFLAGS",
+    "CC",
+    "CXX",
+    "RUSTC_WRAPPER",
+    "PYTEST_ADDOPTS",
+    "NPM_CONFIG_SCRIPT_SHELL",
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_NODE_OPTIONS",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "OPENSSL_CONF",
+    "SSLKEYLOGFILE",
     "BASH_ENV",
+    "BASHOPTS",
+    "PS4",
+    "ZDOTDIR",
     "ENV",
     "CDPATH",
     "IFS",
     "GLOBIGNORE",
     "PROMPT_COMMAND",
     "SHELLOPTS",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
     "GIT_EXEC_PATH",
     "GIT_EXTERNAL_DIFF",
     "GIT_TEMPLATE_DIR",
@@ -82,7 +115,8 @@ DANGEROUS_ENV_VARS: frozenset = frozenset({
     "CLAUDE_CODE_ENTRYPOINT",
 })
 
-_DANGEROUS_ENV_PREFIXES: Tuple[str, ...] = ("LD_", "DYLD_")
+_DANGEROUS_ENV_PREFIXES: Tuple[str, ...] = ("LD_", "DYLD_", "BASH_FUNC_", "CARGO_TARGET_")
+_DISALLOWED_OVERRIDE_ENV_VARS: frozenset = frozenset({"HOME", "SHELL"})
 
 _BASE_ALLOWED_ENV: Tuple[str, ...] = (
     "PATH",
@@ -178,14 +212,15 @@ _PREF_SECRET_RE = re.compile(
 )
 _AUTH_HDR_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])([\"']?)((?:Authorization|X-OmniCLI-Key|Proxy-Authorization))\1\s*:\s*"
-    r"(?:(?:Bearer|Basic|Token|ApiKey)\s+)?([\"']?)([A-Za-z0-9._~+/=-]{6,})\3"
+    r"([\"']?)(?:(?:Bearer|Basic|Token|ApiKey)\s+)?([A-Za-z0-9._~+/=-]{6,})\3"
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})")
+_SCHEMELESS_CRED_RE = re.compile(r"(?i)\b([A-Za-z0-9._-]+):([^\s/@'\"]{3,})@([A-Za-z0-9.-]+(?::\d+)?)")
 _KV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])([\"']?)([A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?key|access[_-]?token|"
     r"api[_-]?token|id[_-]?token|bot[_-]?token|private[_-]?token|secret(?:_?key)?|auth[_-]?token|"
     r"refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|password|passwd|"
-    r"credential|session[_-]?id|cookie|database_url|bearer_token)[A-Za-z0-9_-]*)\1"
+    r"credential|session[_-]?id|cookie|database_url|bearer_token|[_-]token|token)[A-Za-z0-9_-]*)\1"
     r"(\s*(?:=|:)\s*)"
     r'("(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^\s,;`\'"<>]+)'
 )
@@ -290,7 +325,7 @@ def has_symlink_component(
     """Return True if path (below root, if provided) traverses or names a symlink."""
     try:
         cand = Path(path).expanduser()
-        if os.path.islink(str(cand)):
+        if (root is None or cand.is_absolute()) and os.path.islink(str(cand)):
             return True
         if root is not None:
             root_orig = Path(root).expanduser()
@@ -476,6 +511,8 @@ def verify_owner_and_perms(
 def file_lock(path: Union[str, Path]) -> Iterator[None]:
     """Cross-process & re-entrant intra-process exclusive advisory lock using sidecar .lock file."""
     p = Path(path).expanduser()
+    if has_symlink_component(p.parent):
+        raise SecurityError(f"refusing symlinked lock directory: {p.parent}")
     p.parent.mkdir(parents=True, exist_ok=True)
     lock_path = p.with_name(f".{p.name}.lock")
     if os.path.islink(str(lock_path)):
@@ -495,13 +532,15 @@ def file_lock(path: Union[str, Path]) -> Iterator[None]:
             finally:
                 held[lock_key] -= 1
             return
-        flags = os.O_CREAT | os.O_RDWR | _SAFE_O_NOFOLLOW
+        flags = os.O_CREAT | os.O_RDWR | _SAFE_O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(str(lock_path), flags, 0o600)
         try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise SecurityError(f"refusing non-regular lock file: {lock_path}")
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise SecurityError(f"lock file {lock_path} not owned by current user")
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             held[lock_key] = 1
             try:
@@ -528,7 +567,7 @@ def safe_read_text(
     elif reject_symlinks and has_symlink_component(p):
         raise SecurityError(f"symlink rejected: {path}")
 
-    flags = os.O_RDONLY | (_SAFE_O_NOFOLLOW if reject_symlinks else 0)
+    flags = os.O_RDONLY | (_SAFE_O_NOFOLLOW if reject_symlinks else 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(p), flags)
     except FileNotFoundError:
@@ -585,11 +624,12 @@ def atomic_write_text(
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        fd = -1
         os.replace(tmp_name, str(p))
     except Exception:
         if fd >= 0:
@@ -688,6 +728,8 @@ def redact_secrets(
         s = _WEBHOOK_RE.sub("<redacted>", s)
         if "@" in s:
             s = _CRED_URI_RE.sub(r"\1<redacted>@", s)
+    elif "@" in s and ":" in s:
+        s = _SCHEMELESS_CRED_RE.sub(r"\1:<redacted>@\3", s)
     s = _PREF_SECRET_RE.sub("<redacted>", s)
 
     def _auth_repl(m: re.Match) -> str:
@@ -739,6 +781,13 @@ def redact_secrets(
     return s
 
 
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|access[_-]?key|access[_-]?token|api[_-]?token|id[_-]?token|"
+    r"bot[_-]?token|private[_-]?token|secret|auth[_-]?token|refresh[_-]?token|"
+    r"private[_-]?key|signing[_-]?key|password|passwd|credential|authorization|proxy-authorization|x-omnicli-key)$"
+)
+
+
 def redact_structure(
     obj: Any,
     *,
@@ -775,15 +824,18 @@ def redact_structure(
             for item in obj
         )
     if isinstance(obj, dict):
-        return {
-            k: redact_structure(
-                v,
-                redact_paths=redact_paths,
-                redact_emails=redact_emails,
-                redact_high_entropy=redact_high_entropy,
-            )
-            for k, v in obj.items()
-        }
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and isinstance(v, str) and v and _SENSITIVE_DICT_KEY_RE.search(k):
+                out[k] = "<redacted>"
+            else:
+                out[k] = redact_structure(
+                    v,
+                    redact_paths=redact_paths,
+                    redact_emails=redact_emails,
+                    redact_high_entropy=redact_high_entropy,
+                )
+        return out
     return obj
 
 
@@ -795,6 +847,7 @@ def _strip_proxy_credentials(url: str) -> str:
     candidate = f"http://{s}" if schemeless else s
     try:
         parsed = urllib.parse.urlsplit(candidate)
+        port = parsed.port
     except ValueError:
         return ""
     if parsed.username is None and parsed.password is None:
@@ -802,7 +855,7 @@ def _strip_proxy_credentials(url: str) -> str:
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    netloc = f"{host}:{port}" if port else host
     if schemeless:
         return netloc + (parsed.path if parsed.path not in ("", "/") else "")
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
@@ -828,7 +881,8 @@ def validate_env_passthrough(names: Iterable[str]) -> Tuple[List[str], List[str]
         if not name or "=" in name or "\x00" in name:
             rejected.append(str(raw))
             continue
-        if is_dangerous_env_var(name) or name.upper().startswith("OMNICLI_"):
+        upper = name.upper()
+        if is_dangerous_env_var(name) or upper.startswith("OMNICLI_") or upper in _DISALLOWED_OVERRIDE_ENV_VARS:
             rejected.append(name)
             continue
         safe.append(name)
@@ -938,19 +992,64 @@ def safe_git_env(*, allow_fake_env: bool = False) -> Dict[str, str]:
     return env
 
 
+_ALLOWED_AGENT_OVERRIDE_KEYS: frozenset = frozenset({
+    "name", "vendor", "bin", "strengths", "readonly", "edit", "base_args", "args",
+    "model_args", "effort_args", "effort_levels", "add_dir_args", "image_args",
+    "sees_images", "options_before_prompt", "env_passthrough", "install",
+    "install_hint", "login_hint", "cost_per_call", "disabled",
+})
+
+
+def _adapter_flag_violation(tokens: List[str]) -> Optional[str]:
+    low_tokens = [tok.lower() for tok in tokens]
+    for idx, low in enumerate(low_tokens):
+        if any(bad in low for bad in DANGEROUS_ADAPTER_FLAGS):
+            return tokens[idx]
+        if "--mode=yolo" in low or "--permission-mode=bypasspermissions" in low or "--permission-mode=dontask" in low:
+            return tokens[idx]
+        if idx + 1 < len(low_tokens):
+            nxt = low_tokens[idx + 1]
+            if low == "--mode" and nxt == "yolo":
+                return f"{tokens[idx]} {tokens[idx + 1]}"
+            if low == "--permission-mode" and nxt in ("bypasspermissions", "dontask"):
+                return f"{tokens[idx]} {tokens[idx + 1]}"
+            if low in ("--allowedtools", "--allowed-tools") and (nxt == "*" or "bash(*)" in nxt or nxt == "bash"):
+                return f"{tokens[idx]} {tokens[idx + 1]}"
+    return None
+
+
 def validate_agent_override(name: str, override: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """Validate one override entry from ~/.omnicli/agents.json. Fail closed on unsafe overrides."""
     warnings: List[str] = []
+    try:
+        validate_safe_id(name, label="agent name")
+    except SecurityError as ex:
+        return None, [f"agent override {name!r} rejected: {ex}"]
     if not isinstance(override, dict):
         return None, [f"agent override {name!r} ignored: expected JSON object"]
 
-    cleaned: Dict[str, Any] = dict(override)
+    cleaned: Dict[str, Any] = {}
+    for k, v in override.items():
+        if not isinstance(k, str) or k.startswith("_") or k not in _ALLOWED_AGENT_OVERRIDE_KEYS:
+            warnings.append(f"agent {name!r}: stripped unsupported override key {k!r}")
+            continue
+        cleaned[k] = v
 
     # Check bin
     if "bin" in cleaned:
         bin_val = cleaned["bin"]
-        if not isinstance(bin_val, str) or not bin_val.strip() or any(c.isspace() or ord(c) < 32 for c in bin_val):
+        if (
+            not isinstance(bin_val, str)
+            or not bin_val.strip()
+            or bin_val.strip() in (".", "..")
+            or any(c.isspace() or ord(c) < 32 for c in bin_val)
+        ):
             return None, [f"agent override {name!r} rejected: unsafe 'bin' {bin_val!r}"]
+
+    if "effort_levels" in cleaned:
+        levels = cleaned["effort_levels"]
+        if not isinstance(levels, list) or not all(isinstance(x, str) and SAFE_EFFORT_RE.fullmatch(x.strip()) for x in levels):
+            return None, [f"agent override {name!r} rejected: 'effort_levels' must be a list of valid effort tier names"]
 
     # Reject permission-bypass flags across every flag/argument template list
     for key in (
@@ -961,10 +1060,9 @@ def validate_agent_override(name: str, override: Any) -> Tuple[Optional[Dict[str
             val = cleaned[key]
             if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
                 return None, [f"agent override {name!r} rejected: {key!r} must be a list of strings"]
-            for tok in val:
-                low = tok.lower()
-                if any(bad in low for bad in DANGEROUS_ADAPTER_FLAGS):
-                    return None, [f"agent override {name!r} rejected: forbidden permission-bypass flag {tok!r}"]
+            bad_tok = _adapter_flag_violation(val)
+            if bad_tok:
+                return None, [f"agent override {name!r} rejected: forbidden permission-bypass flag {bad_tok!r}"]
 
     # Filter env_passthrough against linker/interpreter hijacking
     if "env_passthrough" in cleaned:

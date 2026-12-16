@@ -7,7 +7,7 @@ injection). With settings `verify_policy` = "strict" (default):
 1. ONE parser (parse_command) turns the command into pipelines of argv lists. The validator and the
    executor both use it, so what is checked is exactly what runs.
 2. Each argv must match an ALLOWED FORM (no denylists):
-     python/python3  [-B|-u|-q|-I|-s|-E] -m <test module | project module> ...  |  <project .py> ...
+     python/python3  [-B|-u|-q|-s|-E] -m <test module | project module> ...  |  <project .py> ...
      node            --test [paths]  |  <project .js|.mjs|.cjs> ...
      npm/pnpm/yarn/bun  test | run <script>      deno test      go test|vet|build (no @version)
      cargo test|check|build|clippy|fmt     mvn/gradle/swift/dotnet: test-type goals
@@ -20,10 +20,14 @@ injection). With settings `verify_policy` = "strict" (default):
    /dev/null) or ~, and may not contain '..' (Go's ./... excepted); launcher arguments may not be
    URLs or scheme-prefixed (data:, npm:, ...).
 3. run_verify_command() executes the argvs itself - NO SHELL - so nothing is expanded after
-   validation (no globs, braces, variables). On macOS every process runs under sandbox-exec:
-   no network; reading files inside $HOME is denied except the project and toolchain folders;
-   programs inside $HOME (other than the project and toolchains) can't be started, nor
-   security/osascript/curl/ssh/...; writes only to the project, temp folders and tool caches.
+   validation (no globs, braces, variables). Each process runs fail-closed under an OS sandbox:
+   - macOS (sandbox-exec): no network; reading files inside $HOME is denied except the project
+     and toolchain folders (and .cargo/config.toml + project .omnicli stay unreadable); programs
+     inside $HOME (other than the project and toolchains) can't be started, nor
+     security/osascript/curl/ssh/...; writes only to the project, temp folders and tool caches.
+   - Linux (bubblewrap bwrap): --unshare-all --die-with-parent; ephemeral --tmpfs $HOME and /tmp;
+     read-only / plus project toolchain paths (with secret dotfile literals including ~/.cargo/config.toml
+     masked by /dev/null); writable project directory with .git and .omnicli remounted read-only.
 
 `verify_policy` = "trust" skips steps 1-2 and runs the text with /bin/sh (still sandboxed unless
 `verify_sandbox` = false) - an explicit, user-chosen trade-off.
@@ -48,7 +52,7 @@ TEST_MODULES = {"unittest", "pytest", "py_compile", "compileall", "doctest"}
 RISKY_MODULES = {"pip", "ensurepip", "venv", "virtualenv", "http", "urllib", "smtplib", "smtpd", "ftplib",
                  "telnetlib", "socketserver", "xmlrpc", "webbrowser", "pydoc", "timeit", "cProfile", "profile",
                  "trace", "pdb", "code", "runpy", "site", "zipapp", "asyncio", "idlelib", "turtledemo",
-                 "pipx", "uv", "poetry", "twine", "build", "setuptools", "distutils",
+                 "pipx", "uv", "poetry", "twine", "build", "setuptools", "distutils", "sqlite3",
                  "tarfile", "zipfile", "lib2to3", "fileinput", "shutil", "ctypes", "test",
                  "antigravity", "marshal", "pickle", "shelve"}
 _PY_FLAGS = {"-B", "-u", "-q", "-s", "-E"}
@@ -74,7 +78,7 @@ _MAX_OUTPUT_BYTES = 1_000_000
 
 _PKG_FORBIDDEN_FLAGS = {
     "--script-shell", "--shell", "--userconfig", "--globalconfig", "--preload", "--require", "-r", "--eval", "-e",
-    "--exec",
+    "--exec", "--node-options", "-c", "--config",
 }
 _MAKE_FORBIDDEN_FLAGS = {
     "-f", "--file", "--makefile", "-e", "--environment-overrides", "-E", "--eval",
@@ -94,25 +98,34 @@ _BUILD_TOOL_FORBIDDEN_FLAGS = {
 _DOTNET_FORBIDDEN_FLAGS = {
     "-s", "--settings", "--run-settings", "--test-adapter-path", "-a",
     "--logger", "-l", "-o", "--output", "-p", "--property", "--artifacts-path",
+    "-e", "--environment",
 }
 _DENO_FORBIDDEN_FLAGS = {
-    "-A", "--allow-all", "--allow-run", "--allow-write", "--allow-net", "--allow-ffi",
-    "--allow-env", "--allow-sys", "--eval", "--preload", "--config", "-c", "--import-map",
+    "-A", "-W", "-N", "-E", "-S", "-R",
+    "--allow-all", "--allow-run", "--allow-write", "--allow-net", "--allow-ffi",
+    "--allow-env", "--allow-sys", "--allow-read", "--allow-scripts", "--allow-import",
+    "--eval", "--preload", "--config", "-c", "--import-map",
 }
 _CARGO_FORBIDDEN_FLAGS = {"--config", "--manifest-path", "--target-dir", "-Z"}
 _STREAM_UTILITY_TOOLS = {"test", "[", "grep", "diff", "cmp", "ls", "wc", "head", "tail", "sort", "uniq", "cat", "true", "false"}
 _RUNNER_FORBIDDEN_FLAGS = {
-    "-p", "-c", "--config", "--config-file", "--rootdir", "--confcutdir", "--basetemp", "--import-mode",
+    "-p", "-c", "-d", "--config", "--config-file", "--configuration", "--rootdir", "--confcutdir", "--basetemp", "--import-mode",
     "--override-ini", "--plugin", "--plugins", "--require", "--bootstrap", "--python-executable", "--init-script",
-    "--globalsetup", "--setupfiles", "--setupfilesafterenv", "--rulesdir", "--rules-dir",
+    "--prepend", "--globalsetup", "--globalteardown", "--setupfiles", "--setupfilesafterenv", "--testenvironment",
+    "--resolver", "--preset", "--reporter", "--reporters", "--ui", "--rulesdir", "--rules-dir",
     "--fix", "--fix-dry-run", "--write", "-w", "--compress-program", "--files0-from",
-    "--files-from", "--exclude-from", "--eval", "--preload", "-f", "--project",
-    "--output-file", "--out",
+    "--files-from", "--exclude-from", "--eval", "--preload", "--node-option", "--file", "-f", "--format", "--project",
+    "--output-file", "--outputfile", "--out", "--install-types",
 }
 _UTILITY_FORBIDDEN_FLAGS = {
     "--compress-program", "--files0-from", "--files-from", "--exclude-from",
     "--from-file", "--to-file",
 }
+_SAFE_LONG_FLAG_ALLOWLIST = frozenset({
+    "--exclude", "--include", "--color", "--check", "--count", "--quiet",
+    "--silent", "--recursive", "--verbose", "--version", "--help", "--cov", "--files",
+})
+_SCHEME_EMBED_RE = re.compile(r"(?:^|[=:,])(?:https?|file|data|npm|npx|jsr|git|ssh|ftp):", re.IGNORECASE)
 
 
 class Seg:
@@ -188,10 +201,13 @@ def parse_command(cmd: str) -> Tuple[Optional[List[Tuple[str, Pipeline]]], str]:
 def _path_problem(arg: str, launcher: bool) -> Optional[str]:
     if arg == _DEV_NULL:
         return None
+    if arg.startswith("@") and len(arg) > 1:
+        sub = _path_problem(arg[1:], launcher=True)
+        return sub or f"refers to response file '{arg}'"
     check = arg[:-3] if arg.endswith("...") else arg  # Go's recursive package pattern: ./... or pkg/...
     if ".." in check:
         return f"refers to '{arg}' (no '..' allowed)"
-    if "://" in arg or (launcher and _SCHEME.match(arg)):
+    if "://" in arg or (launcher and (_SCHEME.match(arg) or _SCHEME_EMBED_RE.search(arg))) or _SCHEME_EMBED_RE.search(arg):
         return f"refers to a URL or scheme ('{arg}')"
     pieces = [arg]
     if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2:
@@ -215,14 +231,21 @@ def _forbidden_flag(args: List[str], forbidden: set, *, skip_jvm_props: bool = F
             continue
         raw_head = a.split("=", 1)[0].split(":", 1)[0]
         if raw_head.startswith("--"):
-            if raw_head.lower() in long_banned:
+            low_head = raw_head.lower()
+            if low_head in long_banned:
                 return f"uses disallowed option '{a}'"
+            if len(low_head) >= 3 and low_head not in _SAFE_LONG_FLAG_ALLOWLIST:
+                if any(b.startswith(low_head) for b in long_banned):
+                    return f"uses disallowed option '{a}'"
             continue
         if len(raw_head) > 1 and raw_head[1:].isdigit():
             continue
         if raw_head in short_banned:
             return f"uses disallowed option '{a}'"
         if skip_jvm_props and raw_head.startswith("-D"):
+            low_prop = a.lower()
+            if any(bad in low_prop for bad in ("jvmargs", "executable", "java.options", "javaagent", "script", "shell")):
+                return f"uses disallowed JVM property '{a}'"
             continue
         if len(raw_head) > 2:
             # Inspect bundled short options (e.g. -2f, -sf, -qp, -uo), continuing past digits
@@ -247,7 +270,7 @@ def _check_project_args(args: List[str], project: Optional[Path]) -> Optional[st
                 if sep in a:
                     val = a.split(sep, 1)[1]
                     if val and val != _DEV_NULL:
-                        candidates.append(val)
+                        candidates.extend(p for p in val.split(",") if p and p != _DEV_NULL)
             if not a.startswith("--") and "=" not in a and ":" not in a and len(a) > 2:
                 for i in range(2, len(a)):
                     suf = a[i:]
@@ -255,12 +278,14 @@ def _check_project_args(args: List[str], project: Optional[Path]) -> Optional[st
                         candidates.append(suf)
             if not candidates:
                 continue
+        elif "," in a:
+            candidates.extend(p for p in a.split(",") if p and p != _DEV_NULL)
         else:
             candidates.append(a)
         for cand_str in candidates:
             rel_check = cand_str[:-3] if cand_str.endswith("/...") else cand_str
             norm_parts = Path(rel_check.replace("\\", "/")).parts
-            if norm_parts and norm_parts[0] in {".git", ".omnicli"}:
+            if norm_parts and norm_parts[0].lower() in {".git", ".omnicli"}:
                 return f"accesses protected directory '{a}'"
             if project is not None:
                 cand = project / rel_check
@@ -319,7 +344,7 @@ def _check_argv(prog: str, args: List[str], project: Optional[Path]) -> Optional
             return f"runs '{args[i]}' with python (only .py files in the project)"
         elif project is not None and not _inside(project, args[i]):
             return f"runs '{args[i]}', which isn't a file in the project"
-        return _check_project_args(args[i + 1:], project)
+        return _check_project_args(args[i:], project)
     if prog == "node":
         if not args:
             return "node needs --test or a script"
@@ -334,7 +359,7 @@ def _check_argv(prog: str, args: List[str], project: Optional[Path]) -> Optional
             return f"runs '{args[0]}' with node (only .js files in the project)"
         if project is not None and not _inside(project, args[0]):
             return f"runs '{args[0]}', which isn't a file in the project"
-        return _check_project_args(args[1:], project)
+        return _check_project_args(args, project)
     if prog in _PKG_RUNNERS:
         if not args:
             return f"{prog} needs 'test' or 'run <script>'"
@@ -359,7 +384,10 @@ def _check_argv(prog: str, args: List[str], project: Optional[Path]) -> Optional
         if tool == "playwright" and (len(args) < 2 or args[1] != "test"):
             return "npx playwright may only run 'test'"
         trailing = args[1:]
-        bad_flag = _forbidden_flag(trailing, _RUNNER_FORBIDDEN_FLAGS | _PKG_FORBIDDEN_FLAGS | {"-r", "-y", "--yes", "--call"})
+        bad_flag = _forbidden_flag(
+            trailing,
+            _RUNNER_FORBIDDEN_FLAGS | _PKG_FORBIDDEN_FLAGS | {"-r", "-y", "--yes", "--call", "-p", "--package", "--ignore-existing", "-o", "--output"},
+        )
         if bad_flag:
             return bad_flag
         return _check_project_args(trailing, project)
@@ -409,9 +437,13 @@ def _check_argv(prog: str, args: List[str], project: Optional[Path]) -> Optional
         if bad_flag:
             return bad_flag
         return _check_project_args(args, project)
+    if prog == "ruff" and args and args[0] == "format" and "--check" not in args:
+        return "modifies source files via 'ruff format' without --check"
     extra_ban = {"-o", "--output"}
     if prog in ("jest", "vitest", "mocha", "eslint", "rspec"):
         extra_ban.add("-r")
+    if prog == "mocha":
+        extra_ban.add("-n")
     bad_flag = _forbidden_flag(args, _RUNNER_FORBIDDEN_FLAGS | extra_ban)
     if bad_flag:
         return bad_flag
@@ -467,7 +499,7 @@ _DENIED_TOOLS = [
 ]
 _HOME_SECRET_SUBPATHS = [".ssh", ".aws", ".gnupg", ".kube", ".omnicli"]
 _HOME_SECRET_LITERALS = [
-    ".cargo/credentials", ".cargo/credentials.toml", ".m2/settings.xml",
+    ".cargo/config.toml", ".cargo/credentials", ".cargo/credentials.toml", ".m2/settings.xml",
     ".gradle/gradle.properties", ".npmrc", ".netrc", ".pypirc", ".git-credentials",
 ]
 
@@ -479,10 +511,12 @@ def _sb_quote(path) -> str:
 def sandbox_prefix(project_dir, ephemeral_tmp: Optional[Path] = None) -> Optional[List[str]]:
     """OS sandbox argv prefix (macOS sandbox-exec or Linux bwrap), or None if unavailable."""
     project = Path(os.path.realpath(str(Path(project_dir).expanduser())))
+    home = Path(os.path.realpath(str(Path.home())))
+    if project == home or project in home.parents:
+        return None
     if sys.platform == "darwin":
         if not shutil.which("sandbox-exec"):
             return None
-        home = Path(os.path.realpath(str(Path.home())))
         sub = lambda paths: " ".join(f"(subpath {_sb_quote(p)})" for p in paths)
         lit = lambda paths: " ".join(f"(literal {_sb_quote(p)})" for p in paths)
         readable = [project] + [home / p for p in _HOME_TOOLCHAIN_READ]
@@ -498,12 +532,13 @@ def sandbox_prefix(project_dir, ephemeral_tmp: Optional[Path] = None) -> Optiona
         denied_home_subs = sub([home / p for p in _HOME_SECRET_SUBPATHS])
         denied_home_lits = lit([home / p for p in _HOME_SECRET_LITERALS])
         protected_proj = sub([project / ".git", project / ".omnicli"])
+        omnicli_proj = lit([]) if False else sub([project / ".omnicli"])
         profile = (
             "(version 1)(allow default)(deny network*)"
             f"(deny file-read-data (subpath {_sb_quote(home)}))"
             f"(deny file-read-metadata {denied_home_subs})"
             f"(allow file-read-data {sub(readable)})"
-            f"(deny file-read-data {denied_home_subs} {denied_home_lits})"
+            f"(deny file-read-data {denied_home_subs} {denied_home_lits} {omnicli_proj})"
             f"(deny process-exec (subpath {_sb_quote(home)}) {denied_tools})"
             f"(allow process-exec {sub(runnable)})"
             f"(deny process-exec {protected_proj})"
@@ -515,7 +550,6 @@ def sandbox_prefix(project_dir, ephemeral_tmp: Optional[Path] = None) -> Optiona
         bwrap = shutil.which("bwrap")
         if not bwrap:
             return None
-        home = Path(os.path.realpath(str(Path.home())))
         cmd = [
             bwrap, "--unshare-all", "--die-with-parent",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -533,7 +567,7 @@ def sandbox_prefix(project_dir, ephemeral_tmp: Optional[Path] = None) -> Optiona
                 cmd.extend(["--ro-bind", str(src), str(src)])
         for lit_rel in _HOME_SECRET_LITERALS:
             dst = home / lit_rel
-            if _safe_real_exists(dst):
+            if os.path.lexists(str(dst)) and (os.path.islink(str(dst)) or dst.exists()):
                 cmd.extend(["--ro-bind", "/dev/null", str(dst)])
         cmd.extend(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
         if ephemeral_tmp is not None:

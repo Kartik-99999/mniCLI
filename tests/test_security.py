@@ -167,6 +167,58 @@ class TestSEC01SandboxAndVerify(SecurityTestBase):
         self.assertNotEqual(code, 0)
         self.assertFalse((self.proj / ".git" / "hooks" / "pwned").exists())
 
+    def test_linux_bwrap_blocks_git_network_home_and_outside_writes(self):
+        import shutil
+        import sys
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux bwrap sandbox test")
+        if not shutil.which("bwrap"):
+            if os.environ.get("CI"):
+                self.fail("bwrap is required on Linux CI runner")
+            self.skipTest("bwrap not installed on host")
+        (self.proj / ".git" / "hooks").mkdir(parents=True)
+        (self.proj / ".omnicli" / "team").mkdir(parents=True)
+        (self.proj / ".omnicli" / "team" / "state.json").write_text('{"secret": 1}', encoding="utf-8")
+        probe = Path.home() / f".omnicli-bwrap-probe-{os.getpid()}"
+        probe.write_text("host-home-secret", encoding="utf-8")
+        self.addCleanup(lambda: probe.unlink() if probe.exists() else None)
+
+        code_git, _ = safecmd.run_verify_command("touch .git/hooks/pwned", self.proj, policy="trust", sandbox=True)
+        self.assertNotEqual(code_git, 0)
+        self.assertFalse((self.proj / ".git" / "hooks" / "pwned").exists())
+
+        code_omni, _ = safecmd.run_verify_command("touch .omnicli/team/pwn", self.proj, policy="trust", sandbox=True)
+        self.assertNotEqual(code_omni, 0)
+        self.assertFalse((self.proj / ".omnicli" / "team" / "pwn").exists())
+
+        code_home, out_home = safecmd.run_verify_command(f"cat {probe}", self.proj, policy="trust", sandbox=True)
+        self.assertNotEqual(code_home, 0)
+        self.assertNotIn("host-home-secret", out_home)
+
+        code_net, _ = safecmd.run_verify_command(
+            f"{sys.executable} -c \"import socket; socket.create_connection(('1.1.1.1', 443), timeout=2)\"",
+            self.proj,
+            policy="trust",
+            sandbox=True,
+        )
+        self.assertNotEqual(code_net, 0)
+
+        code_ok, _ = safecmd.run_verify_command("touch ok_in_proj.txt", self.proj, policy="trust", sandbox=True)
+        self.assertEqual(code_ok, 0)
+        self.assertTrue((self.proj / "ok_in_proj.txt").exists())
+
+        fake_home = Path(tempfile.mkdtemp(prefix=".omnicli-bwrap-home-", dir=str(Path.home())))
+        self.addCleanup(shutil.rmtree, fake_home, True)
+        (fake_home / ".cargo").mkdir(parents=True)
+        cargo_cfg = fake_home / ".cargo" / "config.toml"
+        cargo_cfg.write_text("[net]\nsecret-token = 'should-not-leak'\n", encoding="utf-8")
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            _code_cargo, out_cargo = safecmd.run_verify_command(
+                f"cat {cargo_cfg}", self.proj, policy="trust", sandbox=True
+            )
+        self.assertEqual(_code_cargo, 0, out_cargo)
+        self.assertEqual(out_cargo, "")
+
 
 class TestSEC02InjectionAndTemplates(SecurityTestBase):
     def test_context_and_engine_prevent_second_order_shell_injection(self):
@@ -746,6 +798,7 @@ class TestM1ReviewRegressionGuards(SecurityTestBase):
         self.assertFalse((outside_dir / "new_sub").exists())
 
         (self.home / ".cargo").mkdir(exist_ok=True)
+        (self.home / ".cargo" / "config.toml").write_text("[build]\n", encoding="utf-8")
         (self.home / ".cargo" / "credentials.toml").write_text("secret\n")
         etmp = self.tmp / "etmp"
         etmp.mkdir()
@@ -757,6 +810,7 @@ class TestM1ReviewRegressionGuards(SecurityTestBase):
         self.assertIsNotNone(bwrap_cmd)
         joined = " ".join(bwrap_cmd)
         self.assertIn("--unshare-all", joined)
+        self.assertIn(f"--ro-bind /dev/null {os.path.realpath(str(self.home / '.cargo' / 'config.toml'))}", joined)
         self.assertIn(f"--ro-bind /dev/null {os.path.realpath(str(self.home / '.cargo' / 'credentials.toml'))}", joined)
         self.assertLess(joined.index("--tmpfs /tmp"), joined.index(f"--bind {os.path.realpath(str(etmp))}"))
         self.assertLess(joined.index(f"--bind {os.path.realpath(str(self.proj))}"),

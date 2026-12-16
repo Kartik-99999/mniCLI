@@ -273,15 +273,16 @@ def load_agent_specs(config_path: Optional[Path] = None) -> Dict[str, Dict]:
 
 def resolve_bin(spec: Dict) -> Optional[str]:
     b = spec.get("bin", "")
-    if not b:
+    if not isinstance(b, str) or not b.strip() or b.strip() in (".", ".."):
         return None
+    b = b.strip()
     if os.path.sep in b:
-        return b if os.access(b, os.X_OK) else None
+        return b if (os.path.isfile(b) and os.access(b, os.X_OK)) else None
     found = shutil.which(b)
-    if found:
+    if found and os.path.isfile(found):
         return found
     local = Path.home() / ".local" / "bin" / b
-    return str(local) if os.access(str(local), os.X_OK) else None
+    return str(local) if (local.is_file() and os.access(str(local), os.X_OK)) else None
 
 
 def with_options(spec: Dict, model: Optional[str] = None, effort: Optional[str] = None) -> Dict:
@@ -301,7 +302,8 @@ def effort_levels(spec: Dict, model: Optional[str] = None) -> List[str]:
     """Effort values safe for this adapter/model pair when the CLI exposes them."""
     if not spec.get("effort_args"):
         return []
-    levels = list(spec.get("effort_levels") or [])
+    raw_levels = spec.get("effort_levels")
+    levels = [str(x) for x in raw_levels] if isinstance(raw_levels, (list, tuple)) else []
     # Antigravity model ids can encode a fixed reasoning tier (for example
     # gemini-3.8-flash-high). Passing a different --effort to that model fails.
     if str(spec.get("id") or "").lower() == "agy" and model:
@@ -438,18 +440,18 @@ _AGENT_ENV = {
 
 
 def agent_env(spec: Optional[Dict] = None) -> Dict[str, str]:
-    """Environment for a child process. With `spec`, that AI CLI's own variables are added;
-    without it (or with `_isolate_env=True`), no AI credentials are included."""
+    """Environment for a child process. With `spec`, that AI CLI's own variables and
+    explicitly configured passthrough tokens are added; without `spec` (or with
+    `_isolate_env=True`), no AI credentials or `env_passthrough` tokens are included."""
     names = set(_BASE_ENV)
     prefixes: List[str] = []
     passthrough: List[str] = []
-    isolate = bool(spec and spec.get("_isolate_env"))
+    isolate = spec is None or bool(spec.get("_isolate_env"))
     if spec and not isolate:
         extra_names, extra_prefixes = _AGENT_ENV.get(str(spec.get("id", "")), (set(), ()))
         names |= set(extra_names)
         prefixes += list(extra_prefixes)
         passthrough.extend(str(n) for n in (spec.get("env_passthrough") or []))
-    if not isolate:
         try:
             from omnicli import settings
             passthrough.extend(str(n) for n in (settings.get("env_passthrough") or []))
@@ -616,6 +618,7 @@ def run_agent(
         err_path = log_path.with_suffix(".stderr.log")
         if os.path.islink(str(err_path)):
             return AgentRun(name, 126, "", "", 0.0, error=f"refusing symlinked stderr path: {err_path}")
+        log_fd = -1
         try:
             log_fd = os.open(
                 str(log_path),
@@ -624,8 +627,15 @@ def run_agent(
             )
             os.fchmod(log_fd, 0o600)
             log_fh = os.fdopen(log_fd, "w", encoding="utf-8")
+            log_fd = -1
         except Exception:
+            if log_fd >= 0:
+                try:
+                    os.close(log_fd)
+                except OSError:
+                    pass
             log_fh = None
+        err_fd = -1
         try:
             err_fd = os.open(
                 str(err_path),
@@ -634,7 +644,13 @@ def run_agent(
             )
             os.fchmod(err_fd, 0o600)
             err_fh = os.fdopen(err_fd, "w", encoding="utf-8")
+            err_fd = -1
         except Exception:
+            if err_fd >= 0:
+                try:
+                    os.close(err_fd)
+                except OSError:
+                    pass
             err_fh = None
 
     def _on_stdout(line: str) -> None:

@@ -4,9 +4,9 @@ This file records verified checkpoints, environment caveats, open risks, and nex
 
 ---
 
-## Latest Checkpoint: M9 — Independent Final Engineering Audit & Sign-Off (COMPLETED -> Pushed to `engineering/production-grade-transformation`)
+## Latest Checkpoint: M10 — Final Release Assurance & Independent Verification (IN PROGRESS -> Pre-Push Ready)
 
-- **Branch:** `engineering/production-grade-transformation` (M0 `91a9089`, M1 `80b6aec`, M2 `2964c0a`, M3 `0a6befb`, M4 `20de82c`, M5 `5f36b6e`, M6 `5d88a8a`, M7 `aa5111d`, M8 `c483c5c`, plus M9 final sign-off commit on top of `c483c5c`)
+- **Branch:** `engineering/production-grade-transformation` (M0–M9 through `7d9eff0`, M10 intermediate CI fix `1bd13e4`)
 - **Working Copy Notes:** `.omnicli/` is gitignored; untracked `.omnicli/HANDOFF.md` remains untouched locally. No public PyPI uploads, Git tags, or merges into `main` were performed (requires explicit user authorization).
 
 ### Environment & Tooling Caveats Discovered (macOS arm64 Host)
@@ -14,12 +14,12 @@ This file records verified checkpoints, environment caveats, open risks, and nex
 2. Inside the standard sandbox, always prepend `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools` and use `/Library/Developer/CommandLineTools/usr/bin/python3` (`Python 3.9.6`) and `/Library/Developer/CommandLineTools/usr/bin/git` (`Git 2.50.1`).
 3. Reserve unsandboxed execution (`BypassSandbox: true`) strictly for full host `unittest` / coverage runs (verifying real `sandbox-exec` + TCP socket tests) and `git push` / `git fetch`.
 
-### Verified Snapshot (Post-M9 Final Sign-Off)
-- **Standalone Host Test Suite:** `Ran 656 tests in 66.878s` -> **`OK`** (`0` failures, `0` errors, `0` skipped).
-- **Traced Coverage Run:** `scripts/measure_coverage.py --json` -> **`656` tests (`ok=True`, `F=0`, `E=0`, `S=0`)**, **Critical Modules (`18`): `90.5%`** (`6,085/6,725`), **Overall: `85.8%`** (`14,501/16,896`), `--check-coverage --min-critical 85.0` -> **`[PASS]`**.
-- **Static Hygiene, Benchmark & Packaging:** `scripts/ci_checks.py` -> **`[PASS]`**; `scripts/benchmark.py --runs 3 --json` -> `--check-bench` **`[PASS]`** (`26.43 ms` median cold start on 3 runs; `25.22 ms` median on 8 runs); legacy `setuptools 58.0.4` `--no-build-isolation` `omnicli-2.0.0` wheel + `sdist` + isolated venv `--check-dist` -> **`[PASS]`** (`omnicli v2.0.0`, `eval --simulate-routing --no-save --json`: `5/5` evidence scenarios).
-- **Review Gates:** `qa_engineer` (`9a16c08c` on `c483c5c`) **PASS**, `security_engineer` (`149c1769` on `c483c5c`) **PASS**, `independent_reviewer` (`d89cd656` on final M9 fixes) **PASS (`9.5 / 10`)**.
+### Verified Snapshot (M10 Pre-Push / Post-Hardening Baseline)
+- **Standalone Host Test Suite:** `Ran 665 tests` -> **`OK`** (`0` failures, `0` errors, `1` Linux-only `bwrap` skip on macOS `tests/test_security.py:173-174`).
+- **Traced Coverage Run:** `scripts/measure_coverage.py --json` -> **`665` tests (`ok=True`, `F=0`, `E=0`, `S=1`)**, **Critical Modules (`18`): `90.2%`** (`6,332/7,021`), **Overall: `85.8%`** (`14,773/17,213`), `--check-coverage --min-critical 85.0` -> **`[PASS]`**.
+- **Static Hygiene, Benchmark & Packaging:** `scripts/ci_checks.py` -> **`[PASS]`**; `scripts/benchmark.py --runs 3 --json` -> `--check-bench` **`[PASS]`** (`24.73 ms` median cold start); legacy `setuptools` `--no-build-isolation` `omnicli-2.0.0` wheel + `sdist` + isolated venv `--check-dist` -> **`[PASS]`** (`omnicli v2.0.0`, `eval --simulate-routing --no-save --json`: `5/5`).
+- **M10 Specialist Reviews:** `devops_release_engineer` (`0373284f`), `security_engineer` (`e15c00ad`), `red_team_specialist` (`e9a4efa3`), `systems_concurrency_engineer` (`c100230e`), `qa_engineer` (`e914bed3`), plus `independent_reviewer` (`6ba136d9` — all High/Medium/Low findings addressed for re-verification).
 - **Disclosed Limitations & Next Operator Actions:**
-  1. Monitor live GitHub Actions workflow execution on `engineering/production-grade-transformation` (`ubuntu-latest` AppArmor+`bwrap` + `macos-latest` across Python `3.9–3.13`).
-  2. When ready to publish or merge, review PR diff against `main`, create annotated tag/release, and publish to PyPI only with explicit maintainer approval.
-  3. Optional minor future housekeeping: unused `import tempfile` in `omnicli/commands/_doctor_checks.py:14`, minor `stdout` notices in non-exception usage paths (`usage.py:130`, `profiles.py:46`), native Windows non-support without WSL2, and intentionally allowlisted operator `shell=True` prompts in `chat.py`/`visual.py`.
+  1. Monitor live GitHub Actions workflow execution on `engineering/production-grade-transformation` (`ci.yml` & `security.yml` across `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.10–3.13` with live `bwrap`, and `macos-latest` Py `3.9–3.13`).
+  2. When ready to publish or merge, review Draft PR against `main`, create annotated tag/release, and publish to PyPI only with explicit maintainer approval (`pypi.org` verified `404` / available).
+  3. Disclosed minor notes: native Windows is unsupported without WSL2 (`docs/COMPATIBILITY.md`), verification sandboxing is defense-in-depth rather than VM/hypervisor isolation (`SECURITY.md`), and two explicitly allowlisted operator `shell=True` features exist in `chat.py` (`!cmd`) and `visual.py` (`--start-command`).

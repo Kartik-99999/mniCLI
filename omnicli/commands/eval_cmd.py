@@ -126,7 +126,7 @@ def handler(args) -> int:
         return _print_eval_report(report)
     except (OSError, ValueError, json.JSONDecodeError) as ex:
         if getattr(args, "json", False):
-            print(json.dumps({"error": str(ex)}))
+            print(json.dumps({"error": str(ex)}, allow_nan=False))
         else:
             print(f"{BADGE_FAILED} Evaluation error: {ex}", file=sys.stderr)
         return 1

@@ -10,14 +10,13 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from omnicli import runs
+from omnicli import runs, security
 from omnicli.paths import project_state_dir
 
 TAIL_LINES = 3
 COUNT_KEYS = ("done", "failed", "running", "pending", "skipped")
-
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_ANSI_RE = security._ANSI_ESC_RE
+_CTRL_RE = security._CTRL_ALL_RE
 
 
 def _q(path) -> str:
@@ -41,8 +40,7 @@ def _float(v) -> Optional[float]:
 
 def _clean(text: str) -> str:
     """Strip ANSI escapes / control chars so agent output can't garble the terminal."""
-    text = _ANSI_RE.sub("", str(text)).replace("\t", "    ")
-    return _CTRL_RE.sub("", text)
+    return security.sanitize_terminal_text(str(text), allow_newlines=False).replace("\t", "    ")
 
 
 def fmt_duration(seconds) -> str:
@@ -299,7 +297,7 @@ def build_snapshot(project_dir, state: Dict, now: Optional[float] = None) -> Dic
             live[tid] = info
         tasks.append({
             "id": tid,
-            "title": str(t.get("title") or tid),
+            "title": _clean(t.get("title") or tid),
             "worker": worker,
             "status": status,
             "tries": len(attempts),
@@ -384,8 +382,8 @@ def build_snapshot(project_dir, state: Dict, now: Optional[float] = None) -> Dic
     report = sdir / "REPORT.md"
     return {
         "dir": str(d),
-        "project_name": str(state.get("project_name") or ""),
-        "goal": str(state.get("goal") or ""),
+        "project_name": _clean(state.get("project_name") or ""),
+        "goal": _clean(state.get("goal") or ""),
         "phase": phase,
         "alive": alive,
         "interrupted": interrupted,

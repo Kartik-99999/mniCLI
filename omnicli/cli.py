@@ -537,7 +537,6 @@ def handle_recipe(args, scanner: CliScanner):
 
 
 def _slugify(text: str, words: int = 4) -> str:
-    import re
     tokens = re.findall(r"[a-z0-9]+", text.lower())
     stop = {"a", "an", "the", "with", "and", "for", "to", "of", "in", "on", "build", "create", "make", "me"}
     picked = [t for t in tokens if t not in stop][:words] or ["project"]
@@ -560,7 +559,8 @@ def handle_team(args, scanner: CliScanner):
             print(json.dumps({"dir": str(target) if target else None, "phase": None, "complete": False,
                               "exit_code": code,
                               "tasks": {"done": 0, "failed": 0, "skipped": 0, "pending": 0, "total": 0},
-                              "report": None, "calls": 0, "minutes": 0.0, "error": plain}), flush=True)
+                              "report": None, "calls": 0, "minutes": 0.0, "error": plain},
+                             allow_nan=False), flush=True)
         return code
 
     goal = " ".join(args.goal or []).strip()

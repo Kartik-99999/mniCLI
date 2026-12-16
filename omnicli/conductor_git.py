@@ -21,6 +21,28 @@ from omnicli.conductor_tasks import (
 from omnicli.ui import BADGE_FAILED, BADGE_INFO, BADGE_WARN, c_dim
 
 
+def _repo_prefix(root: Path) -> str:
+    """Relative prefix of `root` inside its enclosing Git repo (`""` when root is repo top)."""
+    try:
+        r = subprocess.run(
+            security.safe_git_argv("rev-parse", "--show-prefix"),
+            cwd=str(root),
+            env=security.safe_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode == 0:
+            pref = r.stdout.strip().replace("\\", "/")
+            if pref and not pref.endswith("/"):
+                pref += "/"
+            return pref
+    except Exception:
+        pass
+    return ""
+
+
 def uncommitted_paths(root: Path, limit: Optional[int] = None) -> List[str]:
     """List user/other-agent changes so the lead can keep its plan out of their files."""
     try:
@@ -37,6 +59,14 @@ def uncommitted_paths(root: Path, limit: Optional[int] = None) -> List[str]:
         return []
     if result.returncode:
         return []
+    prefix = _repo_prefix(root)
+
+    def _rel(raw: str) -> str:
+        p = raw.replace("\\", "/")
+        if prefix and p.startswith(prefix):
+            p = p[len(prefix):]
+        return p
+
     records = result.stdout.split("\0")
     found = []
     index = 0
@@ -45,12 +75,12 @@ def uncommitted_paths(root: Path, limit: Optional[int] = None) -> List[str]:
         index += 1
         if len(record) < 4 or record[2] != " ":
             continue
-        path = record[3:].replace("\\", "/")
+        path = _rel(record[3:])
         if path and not (path == ".omnicli" or path.startswith(".omnicli/")):
             found.append(path)
         if "R" in record[:2] or "C" in record[:2]:
             if index < len(records) and records[index]:
-                found.append(records[index].replace("\\", "/"))
+                found.append(_rel(records[index]))
                 index += 1
     paths = list(dict.fromkeys(found))
     return paths if limit is None else paths[:max(0, int(limit))]
@@ -92,6 +122,22 @@ class GitWorkspaceManager:
                 return
             created = True
         h.git = True
+        if not created:
+            cfg_probe = h._git("config", "--local", "--name-only", "--get-regexp",
+                               r"^(filter\.|merge\.[^.]+\.driver|core\.worktree|uploadpack\.packObjectsHook)")
+            if cfg_probe.returncode == 0 and cfg_probe.stdout.strip():
+                bad_keys = ", ".join(cfg_probe.stdout.strip().splitlines()[:4])
+                h.git = False
+                h.say(f"{BADGE_WARN} disabled git checkpoints: untrusted local .git/config key(s) ({bad_keys})")
+                return
+            top = h._git("rev-parse", "--show-toplevel")
+            if top.returncode == 0 and top.stdout.strip():
+                top_real = Path(os.path.realpath(top.stdout.strip()))
+                dir_real = Path(os.path.realpath(str(h.dir)))
+                if dir_real != top_real and top_real not in dir_real.parents:
+                    h.git = False
+                    h.say(f"{BADGE_WARN} disabled git checkpoints: repository root mismatch")
+                    return
         git_dir = Path(h._git("rev-parse", "--absolute-git-dir").stdout.strip() or h.dir / ".git")
         if security.is_within(h.dir, git_dir, allow_root=False, reject_symlinks=False):
             exclude = git_dir / "info" / "exclude"
@@ -202,7 +248,10 @@ class GitWorkspaceManager:
 
     def reject_unsafe_symlinks_staged(self, workspace: Path) -> None:
         """Fail closed if staged changes contain a symlink pointing outside workspace."""
-        raw = self._host._git("diff", "--cached", "--raw", "-z", cwd=workspace).stdout
+        res = self._host._git("diff", "--cached", "--raw", "-z", "--relative", cwd=workspace)
+        if res.returncode != 0:
+            raise RuntimeError("failed to verify staged paths for unsafe symlinks")
+        raw = res.stdout
         tokens = [t for t in raw.split("\0") if t]
         i = 0
         while i < len(tokens):
@@ -222,15 +271,17 @@ class GitWorkspaceManager:
                     break
                 rel_path = tokens[i + 1]
                 i += 2
-            if len(parts) >= 2 and parts[1] == "120000":
+            if len(parts) >= 2 and (parts[1] == "120000" or parts[0] == "120000"):
                 cand = workspace / rel_path
                 if not security.is_within(workspace, cand, allow_root=False, reject_symlinks=False):
+                    self._host._git("reset", "-q", "--", ":(literal)" + rel_path, cwd=workspace)
                     raise RuntimeError(f"refusing symlink escaping workspace: {rel_path}")
                 try:
                     resolved = Path(os.path.realpath(str(cand)))
                     ws_real = Path(os.path.realpath(str(workspace)))
                     resolved.relative_to(ws_real)
                 except ValueError:
+                    self._host._git("reset", "-q", "--", ":(literal)" + rel_path, cwd=workspace)
                     raise RuntimeError(f"refusing external symlink '{rel_path}' in workspace changes")
 
     def changed_files(self, scope: Optional[List[str]]) -> List[str]:
@@ -264,8 +315,7 @@ class GitWorkspaceManager:
             files = h._changed_files(scope)
             if not files:
                 return [], ""
-            spec = files if len(files) <= 300 else (scope or ["."])
-            spec = [":(literal)" + path for path in spec] if scope else spec
+            spec = [":(literal)" + path for path in (files if len(files) <= 300 else (scope or ["."]))]
             stat = h._git("diff", "--cached", "--stat", "--relative", "--", *spec).stdout
             diff = h._git("diff", "--cached", "--relative", "--", *spec).stdout
         if len(diff) > MAX_DIFF_CHARS:

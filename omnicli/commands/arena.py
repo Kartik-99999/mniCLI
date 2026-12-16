@@ -58,6 +58,11 @@ def run_arena(ref, task_id, agent_names, lead=None):
     state = runs.load_state(project)
     if not state or not isinstance(state.get("tasks"), list):
         raise ValueError("the selected run has no readable task plan")
+    try:
+        state, _state_warns = security.validate_loaded_state(state, project)
+    except security.SecurityError as ex:
+        raise ValueError("unsafe saved run state: {}".format(ex))
+    safe_task_id = security.sanitize_id_token(task_id, fallback="task")
     task_index = next((i for i, row in enumerate(state["tasks"]) if row.get("id") == task_id), None)
     if task_index is None:
         raise ValueError("task {!r} is not in this run".format(task_id))
@@ -143,7 +148,7 @@ def run_arena(ref, task_id, agent_names, lead=None):
             spec = conductor.specs[name]
             run = agents.run_agent(spec, prompt, "edit", str(workspace),
                                    timeout=cfg.task_timeout_min * 60,
-                                   log_path=conductor.logs / "arena-{}-{}.md".format(task_id, index + 1),
+                                   log_path=conductor.logs / "arena-{}-{}.md".format(safe_task_id, index + 1),
                                    meta={"kind": "task", "run_dir": str(project), "task_id": task_id})
             # Freeze the proposal before running the checks so their generated files never enter the patch.
             add = _git(worktree, "add", "-A")
@@ -173,7 +178,7 @@ def run_arena(ref, task_id, agent_names, lead=None):
             required.add(agents_task.verify)
         eligible = workflows.strongest_candidates(blind, required)
         if not eligible:
-            reasons = ["{}: {}".format(label, row.get("error") or str(row.get("issues")))
+            reasons = ["{}: {}".format(label, security.sanitize_terminal_text(str(row.get("error") or row.get("issues"))))
                        for label, row in blind.items()]
             raise ValueError("no eligible arena candidate; " + " | ".join(reasons))
         prompt_rows = []
@@ -217,8 +222,10 @@ USER WORKFLOWS:
         patch = made.stdout
         if patch:
             # Verify no symlink is staged in the winning tree before applying (handles R/C 3-token renames)
-            raw_tree = _git(root, "diff", "--raw", "-z", "HEAD", chosen["tree"]).stdout
-            _reject_diff_symlinks(raw_tree)
+            raw_proc = _git(root, "diff", "--raw", "-z", "HEAD", chosen["tree"])
+            if raw_proc.returncode:
+                raise ValueError("could not inspect winning tree entries for symlink safety")
+            _reject_diff_symlinks(raw_proc.stdout)
             applied = _git(root, "apply", "--index", "--binary", "-", input=patch)
             if applied.returncode:
                 raise ValueError("could not apply the winning patch: {}".format((applied.stderr or applied.stdout).strip()))

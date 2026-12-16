@@ -44,6 +44,7 @@ class CancelToken:
         self._event = threading.Event()
         self._r_fd: Optional[int] = None
         self._w_fd: Optional[int] = None
+        r_fd = w_fd = None
         try:
             r_fd, w_fd = os.pipe()
             os.set_blocking(r_fd, False)
@@ -51,6 +52,12 @@ class CancelToken:
             self._r_fd = r_fd
             self._w_fd = w_fd
         except OSError:
+            for fd in (r_fd, w_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             self._r_fd = None
             self._w_fd = None
 
@@ -70,12 +77,11 @@ class CancelToken:
                 return
             self._cancelled = True
             self._event.set()
-            w_fd = None if self._closed else self._w_fd
-        if w_fd is not None:
-            try:
-                os.write(w_fd, b"\x01")
-            except OSError:
-                pass
+            if not self._closed and self._w_fd is not None:
+                try:
+                    os.write(self._w_fd, b"\x01")
+                except OSError:
+                    pass
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         return self._event.wait(timeout=timeout)
@@ -170,7 +176,9 @@ def terminate_process_group(
                             info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                             if info is not None:
                                 break
-                        except OSError:
+                        except OSError as ex:
+                            if getattr(ex, "errno", None) == 10:  # ECHILD: already reaped externally
+                                reaped = True
                             break
                         time.sleep(min(0.05, max(0.005, term_deadline - time.monotonic())))
                 else:
@@ -291,8 +299,19 @@ def _close_quietly(obj) -> None:
         pass
 
 
-def _drain_fd_nb(state: _StreamState, sel: selectors.BaseSelector) -> None:
-    while True:
+def _drain_fd_nb(
+    state: _StreamState,
+    sel: selectors.BaseSelector,
+    *,
+    deadline: Optional[float] = None,
+    cancel_token: Optional[CancelToken] = None,
+    max_chunks: int = 64,
+) -> None:
+    for _ in range(max_chunks):
+        if cancel_token is not None and cancel_token.cancelled:
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            return
         try:
             chunk = os.read(state.fd, 65536)
         except BlockingIOError:
@@ -346,13 +365,6 @@ def run_monitored(
         return ProcResult(126, "", str(ex), time.monotonic() - start, error=f"failed to start: {ex}")
 
     registered = False
-    if register_proc is not None:
-        try:
-            register_proc(proc)
-            registered = True
-        except Exception:
-            pass
-
     def _unregister_once() -> None:
         nonlocal registered
         if registered and unregister_proc is not None:
@@ -372,11 +384,18 @@ def run_monitored(
             except subprocess.TimeoutExpired:
                 return False
 
-    sel = selectors.DefaultSelector()
+    sel = None
     streams: Dict[int, _StreamState] = {}
     timed_out = False
     cancelled = False
     try:
+        if register_proc is not None:
+            try:
+                register_proc(proc)
+                registered = True
+            except Exception:
+                pass
+        sel = selectors.DefaultSelector()
         if proc.stdout is not None:
             st_out = _StreamState("stdout", proc.stdout, max_output_bytes, on_line=on_stdout_line)
             sel.register(st_out.fd, selectors.EVENT_READ, data="stdout")
@@ -393,6 +412,7 @@ def run_monitored(
             except (KeyError, ValueError, OSError):
                 wake_fd = None
 
+        post_exit_deadline: Optional[float] = None
         while any(not s.eof for s in streams.values()):
             if cancel_token is not None and cancel_token.cancelled:
                 cancelled = True
@@ -411,7 +431,21 @@ def run_monitored(
             else:
                 wait_slice = 0.25
 
-            events = sel.select(timeout=wait_slice)
+            if post_exit_deadline is None:
+                with _proc_lock(proc):
+                    exited = getattr(proc, "returncode", None) is not None or proc.poll() is not None
+                if exited:
+                    post_exit_deadline = now + 0.15
+            if post_exit_deadline is not None:
+                rem_post = post_exit_deadline - now
+                if rem_post <= 0:
+                    break
+                wait_slice = min(wait_slice, rem_post)
+
+            try:
+                events = sel.select(timeout=wait_slice)
+            except (OSError, ValueError):
+                events = []
             for key, _mask in events:
                 if key.data == "cancel":
                     # Leave byte in shared self-pipe so sibling waiters also wake immediately
@@ -425,7 +459,7 @@ def run_monitored(
                     break
                 st = streams.get(key.fd)
                 if st is not None:
-                    _drain_fd_nb(st, sel)
+                    _drain_fd_nb(st, sel, deadline=deadline, cancel_token=cancel_token)
             if cancelled:
                 break
 
@@ -455,14 +489,16 @@ def run_monitored(
                     if _reap_step(0.025):
                         break
 
-        # Flush any final buffered bytes without blocking if descriptors already hit EOF
-        for st in streams.values():
-            if not st.eof:
-                _drain_fd_nb(st, sel)
+        # Flush any final buffered bytes cleanly with bounded loop
+        if sel is not None:
+            for st in streams.values():
                 if not st.eof:
-                    st.flush()
+                    _drain_fd_nb(st, sel, deadline=time.monotonic() + 0.05, cancel_token=cancel_token, max_chunks=4)
+                    if not st.eof:
+                        st.flush()
     finally:
-        sel.close()
+        if sel is not None:
+            _close_quietly(sel)
         _close_quietly(proc.stdout)
         _close_quietly(proc.stderr)
         _unregister_once()
@@ -470,7 +506,9 @@ def run_monitored(
             terminate_process_group(proc, grace=0.5, force_kill=True)
 
     duration = time.monotonic() - start
-    rc = proc.returncode if proc.returncode is not None else (-1 if cancelled else 124)
+    rc = proc.returncode if proc.returncode is not None else (130 if cancelled else 124)
+    if cancelled and rc == 0:
+        rc = 130
     if timed_out:
         rc = 124
     stdout_text = next((s.text() for s in streams.values() if s.tag == "stdout"), "")
@@ -522,7 +560,11 @@ def run_pipeline_monitored(
 ) -> ProcResult:
     """Execute a validated multi-segment pipeline without a shell, enforcing pipefail and monotonic deadline."""
     start = time.monotonic()
-    deadline = start + max(0.05, float(timeout))
+    if cancel_token is not None and cancel_token.cancelled:
+        return ProcResult(130, "", "verify command cancelled", 0.0, cancelled=True)
+    if timeout <= 0:
+        return ProcResult(124, "", "verify command timed out", 0.0, timed_out=True)
+    deadline = start + float(timeout)
     if not segments:
         return ProcResult(1, "", "empty pipeline", 0.0)
 
@@ -593,19 +635,33 @@ def run_pipeline_monitored(
             except (KeyError, ValueError, OSError):
                 wake_fd = None
 
+        post_exit_deadline: Optional[float] = None
         while any(not s.eof for s in streams.values()):
             if cancel_token is not None and cancel_token.cancelled:
                 cancelled = True
                 for p in procs:
                     terminate_process_group(p, grace=1.0, force_kill=True)
                 break
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 timed_out = True
                 for p in procs:
                     terminate_process_group(p, grace=1.0, force_kill=True)
                 break
-            for key, _mask in sel.select(timeout=min(0.25, remaining)):
+            wait_slice = min(0.25, remaining)
+            if post_exit_deadline is None and procs and all(p.poll() is not None for p in procs):
+                post_exit_deadline = now + 0.15
+            if post_exit_deadline is not None:
+                rem_post = post_exit_deadline - now
+                if rem_post <= 0:
+                    break
+                wait_slice = min(wait_slice, rem_post)
+            try:
+                events = sel.select(timeout=wait_slice)
+            except (OSError, ValueError):
+                events = []
+            for key, _mask in events:
                 if key.data == "cancel":
                     cancelled = True
                     try:
@@ -617,7 +673,7 @@ def run_pipeline_monitored(
                     break
                 st = streams.get(key.fd)
                 if st is not None:
-                    _drain_fd_nb(st, sel)
+                    _drain_fd_nb(st, sel, deadline=deadline, cancel_token=cancel_token)
             if cancelled:
                 break
 
@@ -642,7 +698,7 @@ def run_pipeline_monitored(
 
         for st in streams.values():
             if not st.eof:
-                _drain_fd_nb(st, sel)
+                _drain_fd_nb(st, sel, deadline=time.monotonic() + 0.05, cancel_token=cancel_token, max_chunks=4)
                 if not st.eof:
                     st.flush()
     finally:

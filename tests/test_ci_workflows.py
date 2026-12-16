@@ -70,6 +70,8 @@ class TestRepositoryCiChecks(unittest.TestCase):
             "macos-latest",
             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
             "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+            "tests.test_safecmd",
+            "tests.test_m10_release_assurance",
             "eval --simulate-routing --no-save --json",
         ):
             self.assertIn(needle, sec_text)

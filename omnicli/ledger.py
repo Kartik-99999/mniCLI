@@ -497,7 +497,7 @@ def record_quota_reset(agent: str, reset_at: float, reason: str = "") -> None:
 
 
 def active_quota_resets(now: Optional[float] = None) -> Dict[str, Dict]:
-    data, _warn = storage.read_json_object(quota_resets_path(), quarantine_corrupt=True)
+    data, _warn = storage.read_json_object(quota_resets_path(), quarantine_corrupt=False)
     current = _finite_float(time.time() if now is None else now, default=time.time(), minimum=0.0)
     active: Dict[str, Dict] = {}
     for agent, item in data.items():

@@ -4,9 +4,9 @@ OmniCLI brings AI coding CLIs together to plan, build, verify, and review a proj
 
 ![OmniCLI chat mode](docs/chat.png)
 
-OmniCLI is host-verified on macOS (`arm64`, Python 3.9.6) with GitHub Actions CI configured across macOS and Ubuntu Linux (`bubblewrap`) for Python `3.9–3.13`, and uses only the Python standard library at runtime. Native Windows is not supported because process management uses Unix process groups and POSIX file locks (see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+OmniCLI is host-verified on macOS (`arm64`, Python 3.9.6) with GitHub Actions CI configured across macOS (Python `3.9–3.13`) and Ubuntu Linux (`ubuntu-24.04` for Python `3.9`, `ubuntu-latest` for Python `3.10–3.13` with `bubblewrap`), and uses only the Python standard library at runtime. Native Windows is not supported because process management uses Unix process groups and POSIX file locks (see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 
-Tested AI CLI versions: Claude 2.1.332, Codex CLI 0.172.0, agy 1.5.18, and Muse 1.4.24.
+Baseline CLI compatibility checked during development against Claude 2.1.332, Codex CLI 0.172.0, agy 1.5.18, and Muse 1.4.24 (automated test suites run offline using `tests/fake_agent.py`).
 
 ---
 
@@ -166,9 +166,8 @@ How it behaves:
   installed>`, read-only checks (`test`, `grep`, `diff`, …), joined with `&&`/`||` or piped into read-only tools.
   No inline code, `$`, `;`, sub-shells, URLs, `..` or paths outside the project. Anything else is dropped (the task
   is then reviewed by reading the code), and every command that will run is shown in full with the plan. Checks
-  run **without a shell** (nothing is expanded after checking), and each process runs fail-closed under an OS sandbox (`sandbox-exec` on macOS, `bubblewrap` `bwrap` on Linux): **no network; nothing in your home folder can be read except the project and toolchain folders;
-  no programs from your home folder, no `security`/`curl`/`ssh`; no writes outside the project and temp/caches**. Opt out knowingly with `omnicli config set verify_policy trust` /
-  `verify_sandbox false`. The tests themselves are still AI-written code — for untrusted projects use a container/VM.
+  run **without a shell** (nothing is expanded after checking), and each process runs fail-closed under an OS sandbox: **no network; on macOS (`sandbox-exec`) nothing in your home folder can be read except the project and toolchain folders (with `.omnicli` and `.cargo/config.toml` hidden), no programs from your home folder or `security`/`curl`/`ssh` can run, and writes stay inside the project and temp/caches; on Linux (`bubblewrap` `bwrap`) `--unshare-all` disables networking, `$HOME` and `/tmp` are ephemeral `tmpfs` mounts with secret dotfile literals masked, and `.git`/`.omnicli` stay read-only**. Opt out knowingly with `omnicli config set verify_policy trust` /
+  `verify_sandbox false`. OS sandboxes are strong defense-in-depth, not hypervisor/VM isolation — the tests themselves are still AI-written code, so use a container/VM for untrusted projects.
 - **No secrets leak to the AIs** – AI CLIs and the commands they run get an allow-listed environment: basics,
   proxies/certificates, toolchain paths, and only *that* AI's own variables (`ANTHROPIC_*` for Claude, `OPENAI_*`
   for Codex, …). Cloud keys, deploy tokens and your SSH agent are not passed. Add what a project needs with
@@ -193,7 +192,7 @@ How it behaves:
 ### Learning and advanced team modes
 
 - **Local skill history:** task categories, first-pass approvals, revisions, and duration feed `omnicli skills`.
-  Once an agent has at least three recorded tasks in a category, the lead gets the aggregate as a routing hint.
+  Once an agent has at least three recorded tasks in a category, the lead gets the aggregate as a routing hint; worker selection also applies a Bayesian category/recency confidence prior (`score_candidates`) over logged outcomes.
 - **Usage-cap-aware routing:** when OmniCLI detects a provider reset time, `omnicli usage` shows it and the scheduler
   sends work to another available agent or queues work until the earliest known reset.
 - **Independent review and tests:** `--cross-vendor-review` requires a reviewer from another provider;
@@ -222,8 +221,8 @@ Run `omnicli` with no arguments in a terminal and talk to it in plain English, l
 - **Plain text** goes to the lead AI (read-only). It answers questions about the current project (it can read the
   files and the team's history) and, when you ask for code to be built or changed, proposes a team run —
   you confirm the goal and folder, then the plan, before anything starts.
-- **`/commands`** run instantly with no AI call: `/build <goal>`, `/status`, `/logs t2`, `/undo t3`, `/continue`,
-  `/usage`, `/export`, `/review`, `/project <dir>`, `/new <dir>`, `/lead <agent>`, `/clear`, `/help`, `/exit`.
+- **Inspect/utility `/commands`** run immediately with no AI call (`/status`, `/logs t2`, `/undo t3`,
+  `/usage`, `/export`, `/project <dir>`, `/new <dir>`, `/lead <agent>`, `/clear`, `/help`, `/exit`), while `/build <goal>`, `/review`, `/continue`, and `/resume` invoke the AI team or reviewer after confirmation.
 - **`!command`** runs a shell command in the project folder (`!ls`, `!git log --oneline`).
 - **Drop an image** (screenshot, mockup, error) into the terminal: after Enter it shows as `[Image #1]`, a safe copy is
   kept in `~/.omnicli/chat/attachments/`, and it is sent to the AI — attached natively for Codex and Muse, opened by
@@ -344,13 +343,14 @@ omnicli project "setup vite react web app with git repo"
 ### 2. 🔍 Device CLI Discovery (`omnicli scan`)
 OmniCLI scans system `$PATH` and local binary directories (`/opt/homebrew/bin`, `~/.local/bin`, `/usr/local/bin`, etc.) to discover and categorize all available command-line tools:
 - **SCM:** `git`, `gh`, `svn`, `hg`
-- **Package Managers:** `npm`, `pnpm`, `yarn`, `bun`, `pip`, `pip3`, `poetry`, `uv`, `brew`, `cargo`
-- **Runtimes:** `python3`, `node`, `deno`, `bun`, `go`, `rustc`, `gcc`, `clang`, `java`, `swift`, `php`, `ruby`
-- **Containers & Cloud:** `docker`, `docker-compose`, `colima`, `podman`, `kubectl`, `helm`, `aws`
+- **Package Managers:** `npm`, `pnpm`, `yarn`, `bun`, `pip`, `pip3`, `poetry`, `uv`, `cargo`, `brew`, `composer`, `gem`
+- **Runtimes & Compilers:** `python3`, `python`, `node`, `deno`, `go`, `rustc`, `gcc`, `clang`, `java`, `javac`, `swift`, `php`, `ruby`
+- **Containers & Cloud:** `docker`, `docker-compose`, `colima`, `podman`, `kubectl`, `helm`, `terraform`, `aws`
 - **Build & Tasks:** `make`, `cmake`, `gradle`, `mvn`, `npx`
-- **Testers & Linters:** `pytest`, `eslint`, `prettier`, `ruff`, `black`, `tsc`
-- **AI Agents:** `claude`, `codex`, `agy`, `muse`, `higgsfield`, `kiro-cli`
-- **Utilities:** `curl`, `wget`, `jq`, `openssl`, `ssh`, `rsync`, `tar`, `zip`
+- **Testers & Linters:** `pytest`, `eslint`, `prettier`, `ruff`, `black`, `mypy`, `tsc`
+- **AI Agents:** `claude`, `codex`, `agy`, `AGY`, `muse`, `higgsfield`, `kiro-cli`
+- **Network Utilities:** `curl`, `wget`, `jq`, `openssl`, `ssh`, `rsync`
+- **System Utilities:** `tar`, `zip`, `unzip`
 
 ```bash
 # View all installed tools
@@ -413,7 +413,7 @@ omnicli run pipeline.json -d ./my-project
 - `{{steps.<id>.first_line}}` : First line of stdout.
 - `{{steps.<id>.json.<field>}}` : Parsed JSON output property from CLI.
 - `{{project.dir}}` : Target project working directory.
-- `{{env.VAR_NAME}}` : Environment variable.
+- `{{env.VAR_NAME}}` : Allowlisted non-secret environment variable (`security.filtered_env(allow_fake_env=False)`).
 
 ---
 
@@ -448,11 +448,13 @@ python3 scripts/measure_coverage.py --critical-only
 python3 scripts/benchmark.py --runs 3 --json
 ```
 
-Run offline routing & agent evaluations cleanly with:
+Run the offline 5-scenario Bayesian routing simulation (`"source": "simulated"`, no AI calls) cleanly with:
 
 ```bash
 omnicli eval --simulate-routing --no-save
 ```
+
+*(Note: running `omnicli eval` without `--simulate-routing` or `--fake-script` defaults to `"source": "provider"` and invokes configured installed AI CLIs read-only.)*
 
 ---
 
@@ -463,7 +465,7 @@ omnicli eval --simulate-routing --no-save
 - **[Platform Compatibility Matrix](docs/COMPATIBILITY.md)** (macOS/Linux `bubblewrap`, Python `3.9–3.13`, packaging)
 - **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** (sandbox setup, legacy `setuptools 58.0.4`, quota caps, `office` lock keys)
 - **[Contributing Guide](CONTRIBUTING.md)** & **[Changelog](CHANGELOG.md)**
-- **Engineering Audit & Benchmarks:** [docs/engineering/](docs/engineering/PROGRESS.md) (`PROGRESS.md`, `AUDIT_FINDINGS.md`, `TEST_RESULTS.md`, `BENCHMARK_RESULTS.md`, `SECURITY_ASSESSMENT.md`)
+- **Engineering Audit & Benchmarks:** [docs/engineering/PROGRESS.md](docs/engineering/PROGRESS.md) (`PROGRESS.md`, `AUDIT_FINDINGS.md`, `TEST_RESULTS.md`, `BENCHMARK_RESULTS.md`, `SECURITY_ASSESSMENT.md`, `ARCHITECTURE_DECISIONS.md`, `SKILLS_REGISTRY.md`, `HANDOVER.md`, `NEXT_AGENT_PROMPT.md`)
 
 ---
 

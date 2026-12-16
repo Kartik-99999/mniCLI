@@ -8,8 +8,9 @@
 
 Plain text goes to the lead AI (read-only): it answers questions about the current
 project and, when you ask for code to be built or changed, proposes a team run that you
-confirm before anything starts. `/commands` run instantly without an AI call, and
-`!cmd` runs a shell command in the project folder.
+confirm before anything starts. Inspect/utility `/commands` run immediately without an AI
+call (while `/build`, `/review`, `/continue`, and `/resume` launch the AI team/reviewer),
+and `!cmd` runs a shell command in the project folder.
 """
 
 from __future__ import annotations
@@ -236,14 +237,21 @@ class ChatSession:
                 with os.fdopen(src_fd, "rb") as s_fh:
                     raw_bytes = s_fh.read()
                 fd, tmp_name = tempfile.mkstemp(prefix=".img.", dir=str(store))
+                fd_owned = False
                 try:
                     os.fchmod(fd, 0o600)
+                    fd_owned = True
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(raw_bytes)
                         fh.flush()
                         os.fsync(fh.fileno())
                     os.replace(tmp_name, str(dest))
                 except Exception:
+                    if not fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                     try:
                         os.unlink(tmp_name)
                     except OSError:

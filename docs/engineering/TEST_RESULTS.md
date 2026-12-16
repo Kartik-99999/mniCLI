@@ -253,3 +253,21 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 - Live remote GitHub Actions execution across `ubuntu-latest` (`bubblewrap` + `AppArmor` + Linux `os.waitid(WNOWAIT)`) and `macos-latest` (`Python 3.9–3.13`) has not yet run on GitHub (awaits branch push/PR trigger).
 - Native Windows (`win32`) is unsupported without WSL2 (`docs/COMPATIBILITY.md`).
 - Automated test suites use `tests/fake_agent.py` rather than live commercial AI CLIs.
+
+---
+
+## M10 — Release Assurance, CI Matrix Repair & Adversarial Verification (`tests/test_m10_release_assurance.py`)
+
+### 1. Intermediate Remote CI Run (`1bd13e4` — Prior to M10 Final Hardening Push)
+
+- **Security & Eval Verification:** Run `48395607286` -> **`conclusion: success`** (`4/4` jobs passed across `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.12`, and `macos-latest` Py `3.9` / `3.12`).
+- **CI:** Run `48395606959` -> `11/13` jobs passed (`static-hygiene`, `packaging`, `benchmark-smoke`, `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.10–3.12`, `macos-latest` Py `3.9–3.12`); Python `3.13` jobs (`ubuntu-latest`, `macos-latest`) exposed `test_cmd_doctor.py:295` trailing-comma `JSONDecodeError.lineno` `3` vs `4` difference (now fixed via `r"\bline [34]\b"`).
+
+### 2. Local Host Suite, Traced Coverage, Packaging & Benchmarks (Pre-Push M10 Verification)
+
+- **Full Host Suite (`BypassSandbox: true`, macOS arm64 Python 3.9.6):** `Ran 665 tests in 64.073s` -> **`OK`** (`0` failures, `0` errors, `1` skipped — `test_linux_bwrap_blocks_git_network_home_and_outside_writes` uses an inline `if not sys.platform.startswith("linux"): self.skipTest(...)` guard in `tests/test_security.py:173-174`).
+- **Traced Coverage & Threshold Gate:** `scripts/measure_coverage.py --json` -> **`tests_run: 665`, `tests_ok: true` (`F=0`, `E=0`, `S=1`)**, **Critical Modules (`18`): `90.2%`** (`6,332 / 7,021` executable lines), **Overall (`omnicli/`): `85.8%`** (`14,773 / 17,213`); `scripts/ci_checks.py --check-coverage --min-critical 85.0` -> **`[PASS]`**. *(Note: `measure_coverage.py` measures single-process + threaded executable line coverage via `trace`, not branch coverage or child subprocess internals.)*
+- **Static & Workflow Hygiene:** `python3 -m compileall -q omnicli tests scripts && python3 scripts/ci_checks.py` -> **`[PASS] OmniCLI CI checks passed.`**
+- **Benchmark Smoke Gate (`--runs 3 --json` -> `--check-bench`):** **`[PASS]`** (`cli_cold_start median 24.73 ms`; `redact_plain_1mb_ms: 36.34`; `redact_secret_1mb_ms: 46.81`; `sanitize_terminal_1mb_ms: 3.47`; `dag_validate_200_ms: 0.30`; `dag_run_parallel_200_ms: 3.66`).
+- **Legacy Setuptools & Isolated Venv Packaging Check:** Built `omnicli-2.0.0-py3-none-any.whl` and `omnicli-2.0.0.tar.gz`, passed `scripts/ci_checks.py --check-dist ... --site-packages ...` -> **`[PASS]`**; verified isolated `omnicli --version`, `cliconnect --version`, `python -m omnicli --version` (`omnicli v2.0.0`), `omnicli help office`, and `omnicli eval --simulate-routing --no-save --json` (`"source": "simulated"`, `5/5`).
+- **Final Remote M10 Push CI Results:** Pending post-review push on `engineering/production-grade-transformation`.

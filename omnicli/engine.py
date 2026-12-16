@@ -187,7 +187,7 @@ class ExecutionEngine:
                     active_cmd = context.render_template(raw_tpl, prev_step_id=prev_step_id)
                     tried_fallback = True
                     cli_name = alt
-                elif alt:
+                elif alt and (not any(c.isspace() or c in ";|&`$()" for c in alt)):
                     parts = raw_tpl.split(None, 1)
                     raw_tpl = f"{alt} {parts[1]}" if len(parts) > 1 else alt
                     active_cmd = context.render_template(raw_tpl, prev_step_id=prev_step_id)
@@ -214,12 +214,21 @@ class ExecutionEngine:
             if step.env:
                 for k, v in step.env.items():
                     key = str(k)
-                    if security.is_dangerous_env_var(key) or key.upper().startswith("OMNICLI_") or "\x00" in key or "=" in key:
+                    upper = key.upper()
+                    if (
+                        security.is_dangerous_env_var(key)
+                        or upper.startswith("OMNICLI_")
+                        or upper in security._DISALLOWED_OVERRIDE_ENV_VARS
+                        or "\x00" in key
+                        or "=" in key
+                    ):
                         continue
                     val = context.render_template(str(v), prev_step_id=prev_step_id)
                     if key.lower() in security._PROXY_ENV_NAMES:
                         val = security._strip_proxy_credentials(val)
-                    elif key.upper() == "PATH":
+                    elif upper == "PATH":
+                        if str(v).strip() != val and ("{prev}" in str(v) or "{{" in str(v)):
+                            continue
                         val = security._sanitize_path_env(val)
                         if not val:
                             continue

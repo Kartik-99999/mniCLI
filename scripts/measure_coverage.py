@@ -102,6 +102,8 @@ def measure(pattern: str = "test_*.py") -> Dict:
 
         threading.settrace(tracer.globaltrace)
         result = tracer.runfunc(_discover_and_run)
+        if not result.wasSuccessful():
+            sys.stderr.write(stream.getvalue() + "\n")
     finally:
         threading.settrace(prev_thread_trace)
         shutil.rmtree(tmp_home, ignore_errors=True)

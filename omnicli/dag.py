@@ -229,74 +229,83 @@ def run_dag(
     workers = max(1, min(int(max_workers or 8), total))
     aborted_by: Optional[str] = None
 
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    wait_on_exit = True
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            while ready or in_flight:
-                while ready and aborted_by is None and len(in_flight) < workers:
+        while ready or in_flight:
+            while ready and aborted_by is None and len(in_flight) < workers:
+                _, sid = heapq.heappop(ready)
+                if sid in results or sid in failed_blockers:
+                    continue
+                step = plan.steps_by_id[sid]
+                step_counter += 1
+                prev_id = resolve_prev_for_step(step, parallel=True, seq_last_executed=None)
+                fut = pool.submit(execute_fn, step, step_counter, total, prev_id)
+                in_flight[fut] = sid
+
+            if not in_flight:
+                while ready:
                     _, sid = heapq.heappop(ready)
-                    if sid in results or sid in failed_blockers:
-                        continue
-                    step = plan.steps_by_id[sid]
-                    step_counter += 1
-                    prev_id = resolve_prev_for_step(step, parallel=True, seq_last_executed=None)
-                    fut = pool.submit(execute_fn, step, step_counter, total, prev_id)
-                    in_flight[fut] = sid
-
-                if not in_flight:
-                    while ready:
-                        _, sid = heapq.heappop(ready)
-                        if sid not in results:
-                            _record_skip(sid, aborted_by or "Skipped due to upstream failure")
-                    break
-
-                done, _ = concurrent.futures.wait(
-                    list(in_flight), return_when=concurrent.futures.FIRST_COMPLETED
-                )
-                for fut in done:
-                    sid = in_flight.pop(fut)
-                    step = plan.steps_by_id[sid]
-                    try:
-                        res = fut.result()
-                    except Exception as ex:
-                        res = StepResult(
-                            step_id=sid,
-                            exit_code=-1,
-                            stdout="",
-                            stderr=str(ex),
-                            duration_sec=0.0,
-                            success=False,
-                            skipped=False,
-                            error_message=str(ex),
-                            command_executed="",
-                        )
-                        if on_skip is not None:
-                            # Ensure step failure callback / registration occurs cleanly
-                            on_skip(res)
-                    results[sid] = res
-
-                    if not res.success and not step.allow_failure:
-                        overall_success = False
-                        _skip_descendants(sid)
-                        if on_failure == "abort" and aborted_by is None:
-                            aborted_by = f"Aborted after step '{sid}' failed"
-                            if cancel_token is not None:
-                                cancel_token.cancel()
-                    else:
-                        if aborted_by is None:
-                            for child_id in plan.dependents[sid]:
-                                if child_id in results or child_id in failed_blockers:
-                                    continue
-                                in_deg[child_id] -= 1
-                                if in_deg[child_id] == 0:
-                                    heapq.heappush(ready, (plan.index_by_id[child_id], child_id))
-
-            if aborted_by is not None:
-                for sid in plan.topo_order:
                     if sid not in results:
-                        _record_skip(sid, aborted_by)
-    except Exception:
+                        _record_skip(sid, aborted_by or "Skipped due to upstream failure")
+                break
+
+            done, _ = concurrent.futures.wait(
+                list(in_flight), return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for fut in done:
+                sid = in_flight.pop(fut)
+                step = plan.steps_by_id[sid]
+                try:
+                    res = fut.result()
+                except Exception as ex:
+                    res = StepResult(
+                        step_id=sid,
+                        exit_code=-1,
+                        stdout="",
+                        stderr=str(ex),
+                        duration_sec=0.0,
+                        success=False,
+                        skipped=False,
+                        error_message=str(ex),
+                        command_executed="",
+                    )
+                    if on_skip is not None:
+                        # Ensure step failure callback / registration occurs cleanly
+                        on_skip(res)
+                results[sid] = res
+
+                if not res.success and not step.allow_failure:
+                    overall_success = False
+                    _skip_descendants(sid)
+                    if on_failure == "abort" and aborted_by is None:
+                        aborted_by = f"Aborted after step '{sid}' failed"
+                        if cancel_token is not None:
+                            cancel_token.cancel()
+                else:
+                    if aborted_by is None:
+                        for child_id in plan.dependents[sid]:
+                            if child_id in results or child_id in failed_blockers:
+                                continue
+                            in_deg[child_id] -= 1
+                            if in_deg[child_id] == 0:
+                                heapq.heappush(ready, (plan.index_by_id[child_id], child_id))
+
+        if aborted_by is not None:
+            for sid in plan.topo_order:
+                if sid not in results:
+                    _record_skip(sid, aborted_by)
+    except BaseException:
+        wait_on_exit = False
         if cancel_token is not None:
             cancel_token.cancel()
         raise
+    finally:
+        if wait_on_exit:
+            pool.shutdown(wait=True)
+        else:
+            for f in list(in_flight):
+                f.cancel()
+            pool.shutdown(wait=False)
 
     return results, overall_success

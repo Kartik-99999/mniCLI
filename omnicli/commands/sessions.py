@@ -477,8 +477,6 @@ def handle_replay(args) -> int:
 
 def prepare_fork(ref: str, task_id: str, agent: str, destination: Optional[str] = None):
     """Create a Git worktree and saved run state rewound to the chosen task."""
-    import re
-
     rec = runs.find_run(ref)
     if rec is None:
         raise ValueError("no run matches {!r}; see `omnicli runs`".format(ref))

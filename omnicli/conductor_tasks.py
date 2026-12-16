@@ -338,7 +338,7 @@ def missing_dependency(code: int, out: str, project_dir: Path) -> str:
     m = re.search(r"No module named '?([A-Za-z0-9_.]+)'?", out)
     if m:
         root = m.group(1).split(".")[0]
-        if not any((project_dir / c).exists() for c in (root, root + ".py", "src/" + root)):
+        if "Traceback" not in out and not any((project_dir / c).exists() for c in (root, root + ".py", "src/" + root)):
             return f"python module '{root}' is not installed on this machine"
     m = re.search(r"(?:^|\s)([\w.\-/]+): (?:command )?not found", out)
     if code == 127 and m:
@@ -379,7 +379,8 @@ def resolve_add_dirs(dirs: Optional[List[str]]) -> List[str]:
         Path("/"), Path("/etc"), Path("/private/etc"), Path("/System"), Path("/usr"),
         Path("/bin"), Path("/sbin"), Path("/var"), Path("/private/var"),
         home, _paths.omni_home().resolve(),
-        home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", home / ".docker", home / ".config",
+        home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", home / ".docker",
+        home / ".config", home / ".claude", home / ".codex",
     }
     out: List[str] = []
     for raw in dirs or []:
@@ -387,7 +388,17 @@ def resolve_add_dirs(dirs: Optional[List[str]]) -> List[str]:
         if p == Path(p.anchor) or p in sensitive or p in home.parents:
             raise ValueError(f"--add-dir {raw}: refusing sensitive system or credential directory ({p}). "
                              "Point it at a specific project directory.")
-        for cred_dir in (home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube", _paths.omni_home().resolve()):
+        for cred_dir in (
+            home / ".ssh",
+            home / ".aws",
+            home / ".gnupg",
+            home / ".kube",
+            home / ".docker",
+            home / ".config",
+            home / ".claude",
+            home / ".codex",
+            _paths.omni_home().resolve(),
+        ):
             if cred_dir in p.parents:
                 raise ValueError(f"--add-dir {raw}: refusing credential subdirectory ({p}).")
         if not p.is_dir():
@@ -402,6 +413,8 @@ def enforce_completion_gate(data: Dict, tasks: List[Task],
     """Do not report a complete project when a task or runnable required check failed."""
     result = dict(data or {})
     issues = []
+    if not tasks:
+        issues.append("No tasks exist in this run.")
     unfinished = [f"{t.id} ({t.status})" for t in tasks if t.status != "done"]
     if unfinished:
         issues.append("Tasks did not finish successfully: " + ", ".join(unfinished))

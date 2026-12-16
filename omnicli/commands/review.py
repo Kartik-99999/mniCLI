@@ -21,7 +21,6 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -174,7 +173,6 @@ def pick_reviewer(specs: Dict[str, Dict], health: Dict[str, Dict], order: List[s
 
 
 def _key_file_excerpts(target: Path) -> str:
-    from omnicli import security
     names: List[str] = []
     try:
         names += sorted(
@@ -357,28 +355,30 @@ def _score_text(score) -> str:
 def print_review(result: Dict, verbose: bool = False) -> None:
     findings = result.get("findings") or []
     counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
+    clean = security.sanitize_terminal_text
     print()
-    print(f"{c_bold('Review of')} {c_bold(result.get('dir', ''))} {c_dim('by')} {c_magenta(result.get('reviewer', '?'))}")
+    print(f"{c_bold('Review of')} {c_bold(clean(str(result.get('dir', ''))))} {c_dim('by')} {c_magenta(clean(str(result.get('reviewer', '?'))))}")
     print(f"{c_bold('Score:')}   {_score_text(result.get('score'))}")
     if result.get("summary"):
-        print(f"{c_bold('Summary:')} {result['summary']}")
+        print(f"{c_bold('Summary:')} {clean(str(result['summary']))}")
     if not findings:
         print(f"\n{BADGE_SUCCESS} No findings - the reviewer found nothing to fix.")
         return
     rows = []
     for i, f in enumerate(findings, start=1):
-        files = ", ".join(f["files"])
+        files = clean(", ".join(f["files"]))
         if not verbose and len(files) > 40:
             files = files[:37] + "..."
-        title = f["title"] if verbose or len(f["title"]) <= 60 else f["title"][:57] + "..."
+        raw_title = clean(str(f["title"]))
+        title = raw_title if verbose or len(raw_title) <= 60 else raw_title[:57] + "..."
         rows.append([str(i), _severity_cell(f["severity"]), title, files or c_dim("-")])
     title = f"Findings ({len(findings)}: {counts['high']} high, {counts['medium']} medium, {counts['low']} low)"
     print_table(["#", "Severity", "Title", "Files"], rows, title=title)
     for i, f in enumerate(findings, start=1):
-        print(f"{c_bold(f'{i}.')} {_severity_cell(f['severity'], pad=False)} {f['title']}")
+        print(f"{c_bold(f'{i}.')} {_severity_cell(f['severity'], pad=False)} {clean(str(f['title']))}")
         if verbose and f["detail"]:
-            print(f"   {c_dim('Detail:')} {f['detail']}")
-        print(f"   {c_dim('Fix:')} {f['fix'] or '(no fix suggested)'}")
+            print(f"   {c_dim('Detail:')} {clean(str(f['detail']))}")
+        print(f"   {c_dim('Fix:')} {clean(str(f['fix'])) or '(no fix suggested)'}")
     print()
 
 
@@ -513,8 +513,7 @@ def _fix_config(target: Path, reviewer: str, workers: List[str], max_tasks: int)
 
 def _with_saved_options(spec: Dict, name: str) -> Dict:
     """The reviewer's spec with the user's saved lead model / effort."""
-    from omnicli import agents as _ag
-    return _ag.with_saved_lead_options(spec, name)
+    return agents.with_saved_lead_options(spec, name)
 
 
 # --------------------------------------------------------------------------- handler

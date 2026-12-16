@@ -40,6 +40,8 @@ def capture_screen(output):
     tool = shutil.which("screencapture")
     if not tool:
         raise RuntimeError("macOS `screencapture` is unavailable; capture a screenshot manually and use `omnicli review --image FILE`")
+    if os.path.islink(str(output)):
+        raise RuntimeError("refusing symlinked screenshot output path: {}".format(output))
     result = subprocess.run(
         [tool, "-x", str(output)],
         env=security.filtered_env(allow_fake_env=False),
@@ -49,8 +51,12 @@ def capture_screen(output):
         text=True,
         timeout=20,
     )
-    if result.returncode or not Path(output).is_file():
+    if result.returncode or os.path.islink(str(output)) or not Path(output).is_file():
         raise RuntimeError((result.stderr or "screenshot capture failed").strip())
+    try:
+        os.chmod(str(output), 0o600)
+    except OSError:
+        pass
     return Path(output)
 
 
@@ -100,7 +106,8 @@ def handler(args):
         except security.SecurityError as ex:
             print("Visual review error: unsafe screenshot output path ({})".format(ex), file=sys.stderr)
             return 2
-    security.ensure_private_dir(output.parent, mode=0o700)
+    if output.parent != target:
+        security.ensure_private_dir(output.parent, mode=0o700)
     app = None
     safe_env = security.filtered_env(allow_fake_env=False)
     try:

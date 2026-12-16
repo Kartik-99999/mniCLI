@@ -12,7 +12,6 @@ from typing import List, Optional, Tuple
 
 from omnicli import paths, security
 from omnicli.commands._chat_prompt import LOCAL_COMMANDS, PASSTHROUGH
-from omnicli.ui import c_dim
 
 SLASH_DESCRIPTIONS = {
     "agents": "show available AI coding CLIs",

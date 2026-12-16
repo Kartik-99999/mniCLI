@@ -15,17 +15,36 @@ def quarantine_corrupt_file(path: Union[str, Path]) -> Optional[Path]:
     """Safely rename a malformed non-symlink file to <name>.corrupt-<ts> (0o600)."""
     p = Path(path).expanduser()
     try:
-        if not os.path.lexists(str(p)) or os.path.islink(str(p)):
+        if security.has_symlink_component(p.parent) or not os.path.lexists(str(p)) or os.path.islink(str(p)):
             return None
         stamp = time.strftime("%Y%m%d-%H%M%S")
         candidate = p.with_name(f"{p.name}.corrupt-{stamp}")
         n = 1
-        while os.path.lexists(str(candidate)):
-            n += 1
-            candidate = p.with_name(f"{p.name}.corrupt-{stamp}-{n}")
-        os.replace(str(p), str(candidate))
+        while n <= 1000:
+            try:
+                # Atomic non-overwriting link prevents colliding quarantines from clobbering each other.
+                os.link(str(p), str(candidate))
+                break
+            except FileExistsError:
+                n += 1
+                candidate = p.with_name(f"{p.name}.corrupt-{stamp}-{n}")
+            except OSError as link_err:
+                if link_err.errno == getattr(os, "EEXIST", 17) or os.path.lexists(str(candidate)):
+                    n += 1
+                    candidate = p.with_name(f"{p.name}.corrupt-{stamp}-{n}")
+                    continue
+                os.replace(str(p), str(candidate))
+                break
+        else:
+            return None
+        if os.path.lexists(str(p)) and not os.path.islink(str(p)):
+            try:
+                os.unlink(str(p))
+            except FileNotFoundError:
+                pass
         try:
-            os.chmod(str(candidate), 0o600)
+            if not os.path.islink(str(candidate)):
+                os.chmod(str(candidate), 0o600)
         except OSError:
             pass
         return candidate
@@ -45,9 +64,11 @@ def read_json_object(
     try:
         if not os.path.lexists(str(p)):
             return {}, None
-        text, _trunc, _total = security.safe_read_text(
+        text, trunc, _total = security.safe_read_text(
             p, root=root, max_bytes=max_bytes, reject_symlinks=True, allow_missing=True
         )
+        if trunc:
+            return {}, f"refused oversized JSON file {p} (exceeds {max_bytes} bytes)"
         if not text.strip():
             return {}, None
         data = json.loads(text)
@@ -80,7 +101,9 @@ def update_json_locked(
     if private_parent:
         security.ensure_private_dir(p.parent, mode=0o700)
     with security.file_lock(p):
-        current, _warn = read_json_object(p, quarantine_corrupt=quarantine_corrupt, root=root)
+        current, warn = read_json_object(p, quarantine_corrupt=quarantine_corrupt, root=root)
+        if warn and not quarantine_corrupt:
+            raise ValueError(warn)
         updated_copy = dict(current)
         result = updater(updated_copy)
         security.atomic_write_json(

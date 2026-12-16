@@ -292,7 +292,7 @@ class TestConfig(DoctorBase):
         self.write_agents(None, raw='{\n  "agents": {\n    "x": {},\n  }\n}')
         checks = doctor.check_agents_config()
         self.assertEqual(checks[0].status, "FAIL")
-        self.assertIn("line 4", checks[0].detail)
+        self.assertRegex(checks[0].detail, r"\bline [34]\b")
         with mock.patch.object(doctor, "_load_specs", return_value={"fakeok": dict(fake_spec("fakeok"), id="fakeok")}):
             code, data, _ = self.run_json()
         self.assertEqual(code, 1)

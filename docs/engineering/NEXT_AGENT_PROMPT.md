@@ -1,6 +1,6 @@
 # Next Agent Maintenance & Release Prompt (Gemini 4 Hydrogen)
 
-Milestones **M0–M9** are complete on branch `engineering/production-grade-transformation` (parent verified checkpoint `c483c5c`, followed by final M9 sign-off commit). Use this prompt in any future **Gemini 4 Hydrogen** follow-up session for remote CI verification, PR review, or authorized release operations.
+Milestones **M0–M10** on branch `engineering/production-grade-transformation` (M9 `7d9eff0`, M10 intermediate CI fix `1bd13e4` + final M10 commits). Use this prompt in any future **Gemini 4 Hydrogen** follow-up session for maintenance, CI verification, PR review, or authorized release operations.
 
 ---
 
@@ -19,15 +19,15 @@ First, read these files to recover full verified mission state before making any
 
 Check `git -C /Users/kartikbhardwaj/omnicli status` and `git -C /Users/kartikbhardwaj/omnicli log -n 10 --oneline` on `engineering/production-grade-transformation`.
 
-Completed M0–M9 Verified Baseline (M8 `c483c5c` + M9 final commit on branch):
-- Standalone host suite: 656 tests (`OK`, 0 failures/errors/skipped on macOS arm64 Python 3.9.6)
-- Traced coverage: 90.5% Critical Modules (`6,085/6,725`), 85.8% Overall (`14,501/16,896`), `--check-coverage --min-critical 85.0` PASS
-- Static checks (`scripts/ci_checks.py`), benchmark gate (`scripts/benchmark.py`), legacy `setuptools 58.0.4` wheel/sdist/venv smoke tests: PASS
-- Independent M9 review (`independent_reviewer` `d89cd656`): PASS (`9.5 / 10` vs `8.3 / 10` baseline)
+Completed M0–M10 Verified Baseline (`7d9eff0` -> `1bd13e4` -> M10 release assurance):
+- Standalone host suite: 665 offline tests (`0` failures, `0` errors; `1` Linux-only `bwrap` skip on macOS)
+- Traced coverage: 90.2% Critical Modules (`6,332/7,021`), 85.8% Overall (`14,773/17,213`), `--check-coverage --min-critical 85.0` PASS
+- Static checks (`scripts/ci_checks.py`), benchmark gate (`scripts/benchmark.py`), legacy `setuptools` wheel/sdist/venv smoke tests: PASS
+- M10 specialist audits: `devops_release_engineer`, `security_engineer`, `red_team_specialist`, `systems_concurrency_engineer`, `qa_engineer`, and `independent_reviewer`
 
 Next Operator / Maintainer Objectives (when authorized):
-1. Observe remote GitHub Actions CI results across `[ubuntu-latest, macos-latest]` x Python `3.9–3.13` (`ci.yml`, `security.yml`) and resolve any Linux/Ubuntu runner discrepancies if any appear.
-2. Merge PR into `main`, tag release, or publish to PyPI ONLY after explicit user authorization.
+1. Verify all remote GitHub Actions jobs (`ci.yml` + `security.yml` across `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.10–3.13` with live `bwrap`, and `macos-latest` Py `3.9–3.13`) pass cleanly on the latest pushed commit.
+2. Review the Draft PR into `main`, merge, tag release, or publish to PyPI ONLY after explicit user authorization (`omnicli` verified `404` on PyPI).
 
 Non-negotiable constraints:
 - Runtime: Python 3.9+ standard library ONLY (zero third-party runtime dependencies; run sandboxed commands using `/Library/Developer/CommandLineTools/usr/bin/python3` and `/Library/Developer/CommandLineTools/usr/bin/git` with `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools`).

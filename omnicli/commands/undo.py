@@ -394,14 +394,14 @@ def cmd_undo(d: Path, state: Dict, args, as_json: bool) -> int:
 
     # 6. show what will be undone, then confirm
     if not as_json:
-        subject = _git(d, "log", "-1", "--format=%s", full).stdout.strip()
-        print(f"\n{c_bold('Undo')} {c_bold(c_cyan(tid))} {task.get('title', '')}")
+        subject = security.sanitize_terminal_text(_git(d, "log", "-1", "--format=%s", full).stdout.strip())
+        print(f"\n{c_bold('Undo')} {c_bold(c_cyan(tid))} {security.sanitize_terminal_text(str(task.get('title', '')))}")
         print(c_dim(f"  reverts checkpoint {short}: {subject}"))
         stat = _git(d, "show", "--stat", "--format=%h %s", full).stdout.rstrip()
         if stat:
             print()
             for line in stat.splitlines():
-                print(f"  {line}")
+                print(f"  {security.sanitize_terminal_text(line)}")
         if affected:
             print(f"\n{BADGE_WARN} These tasks build on {tid} and are already done - their work stays, "
                   f"but it may now be broken:")

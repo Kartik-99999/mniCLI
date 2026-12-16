@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from omnicli import paths, security
+from omnicli import paths
 
 STREAMS = ("output", "prompt", "stderr")
 # Order matters: ".prompt.md" must be tried before the plain ".md".

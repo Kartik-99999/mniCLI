@@ -34,7 +34,7 @@ AI_COMMAND_SCHEMA = {
 AI_ALLOWED_COMMANDS = set(AI_COMMAND_SCHEMA)
 AI_CONFIG_SUBCOMMANDS = {"list", "get", "path", None}
 # AI-proposed commands that change files or spend AI quota: always ask the user first.
-AI_CONFIRM_COMMANDS = {"undo", "rewind", "continue", "resume", "review"}
+AI_CONFIRM_COMMANDS = {"export", "undo", "rewind", "continue", "resume", "review"}
 # Commands that take -d DIR; chat fills in the current project automatically.
 DIR_COMMANDS = {"status", "logs", "export", "undo", "rewind", "review", "usage"}
 # Slash commands passed straight through to the matching `omnicli <command>`.

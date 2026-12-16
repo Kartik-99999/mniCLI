@@ -19,24 +19,19 @@ All measurements were collected directly on macOS `arm64` (`Python 3.9.6`) with 
 | `dag.validate_and_build` (200-step DAG) | `0.30 ms` | `0.29 ms` | Baseline already optimal | Preserved Kahn topological validation |
 | `dag.run_dag` (200 steps, parallel=True, max_workers=4) | `4.93 ms` | `4.61 ms` | Baseline already optimal | Preserved event-driven thread pool scheduling |
 | `_status_snapshot.build_snapshot` (50 tasks, 150 logs) | `3.80 ms` | `3.02 ms` | **-20.5%** | Combined with fast log parsing & reduced per-task checks |
-| Full host test suite (`unittest discover -s tests`) | `58.237s` (`542` tests, M0) | `48.940s` (`614` tests, M5) | **16.0% faster despite +72 tests** | Cumulative lazy CLI + redaction + ledger + log scanning speedups |
+| Full host test suite (`unittest discover -s tests`) | `58.237s` (`542` tests, M0) | `48.940s` (`614` tests, M5) · `61.721s` (`665` tests, M10) | **M5 -16.0% faster despite +72 tests; M10 scales cleanly (+123 tests)** | Cumulative lazy CLI + redaction + ledger + log scanning speedups |
 
 ---
 
-## Post-M9 Re-Verification (`scripts/benchmark.py`, macOS arm64 Python 3.9.6)
+## Post-M10 Re-Verification (`scripts/benchmark.py`, macOS arm64 Python 3.9.6)
 
-Re-executed directly on the final M9 working tree:
+Re-executed directly on the final M10 working tree:
 
 - **CI Schema Gate Run (`--runs 3 --json` -> `scripts/ci_checks.py --check-bench`):** **`[PASS]`**
-  - `cli_cold_start`: `median 26.43 ms` (`min 26.22 ms`, `max 26.43 ms`)
-  - `redact_plain_1mb_ms`: `38.45 ms` | `redact_secret_1mb_ms`: `50.45 ms` | `sanitize_terminal_1mb_ms`: `3.77 ms`
-  - `ledger_rankings_5k_10k_ms`: `124.85 ms` | `ledger_score_candidates_5k_10k_ms`: `118.52 ms` (`ledger_peak_kb: 18884.9`)
-  - `dag_validate_200_ms`: `0.32 ms` | `dag_run_parallel_200_ms`: `3.87 ms` | `status_snapshot_50_tasks_ms`: `3.39 ms` | `collect_logs_150_files_ms`: `4.19 ms`
-- **Extended Run (`--runs 8 --json`):**
-  - `cli_cold_start`: `median 25.22 ms` (`min 24.88 ms`, `max 25.81 ms`, still ~`2.73x` faster than the `68.87 ms` pre-M5 baseline)
-  - `redact_plain_1mb_ms`: `37.5 ms` | `redact_secret_1mb_ms`: `50.91 ms` | `sanitize_terminal_1mb_ms`: `3.8 ms`
-  - `ledger_rankings_5k_10k_ms`: `122.66 ms` | `ledger_score_candidates_5k_10k_ms`: `118.52 ms` (`ledger_peak_kb: 18884.9`)
-  - `dag_validate_200_ms`: `0.32 ms` | `dag_run_parallel_200_ms`: `3.8 ms` | `status_snapshot_50_tasks_ms`: `3.38 ms` | `collect_logs_150_files_ms`: `4.19 ms`
+  - `cli_cold_start`: `median 24.73 ms` (`min 24.69 ms`, `max 24.91 ms`)
+  - `redact_plain_1mb_ms`: `36.34 ms` | `redact_secret_1mb_ms`: `46.81 ms` | `sanitize_terminal_1mb_ms`: `3.47 ms`
+  - `ledger_rankings_5k_10k_ms`: `116.67 ms` | `ledger_score_candidates_5k_10k_ms`: `112.21 ms` (`ledger_peak_kb: 18884.9`)
+  - `dag_validate_200_ms`: `0.30 ms` | `dag_run_parallel_200_ms`: `3.66 ms` | `status_snapshot_50_tasks_ms`: `3.16 ms` | `collect_logs_150_files_ms`: `3.77 ms`
 
 ---
 

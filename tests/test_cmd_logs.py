@@ -545,10 +545,7 @@ class TestFollow(LogsBase):
 
 class TestCliWiring(LogsBase):
     def test_main_dispatches_logs(self):
-        try:
-            from omnicli import cli
-        except Exception as ex:  # cli.py may be mid-edit by another change
-            self.skipTest(f"omnicli.cli not importable: {ex}")
+        from omnicli import cli
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = cli.main(["--no-banner", "logs", "-d", str(self.proj), "--json"])

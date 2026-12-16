@@ -182,19 +182,26 @@ class Conductor:
         """Why the session budget is used up ('' if it isn't)."""
         from omnicli.budgets import read_control
         live = read_control(self.dir)
-        if "max_calls" in live:
-            self.cfg.max_calls = int(live["max_calls"] or 0)
-        if "max_minutes" in live:
-            self.cfg.max_minutes = float(live["max_minutes"] or 0)
-        max_calls = int(self.cfg.max_calls or 0)
-        max_min = float(self.cfg.max_minutes or 0)
-        if max_calls > 0 and self.calls >= max_calls:
-            return f"{self.calls}/{max_calls} AI calls"
-        if max_min > 0:
-            used = (time.time() - self._run_started) / 60
-            if used >= max_min:
-                return f"{used:.1f}/{max_min:g} minutes"
-        return ""
+        with self.lock:
+            if "max_calls" in live:
+                self.cfg.max_calls = int(live["max_calls"] or 0)
+            if "max_minutes" in live:
+                self.cfg.max_minutes = float(live["max_minutes"] or 0)
+            max_calls = int(self.cfg.max_calls or 0)
+            max_min = float(self.cfg.max_minutes or 0)
+            if max_calls > 0 and self.calls >= max_calls:
+                return f"{self.calls}/{max_calls} AI calls"
+            if max_min > 0:
+                used = (time.time() - self._run_started) / 60
+                if used >= max_min:
+                    return f"{used:.1f}/{max_min:g} minutes"
+            return ""
+
+    def _budget_end(self) -> Optional[float]:
+        """Return wall-clock budget deadline from cfg.max_minutes, or None."""
+        with self.lock:
+            max_min = float(self.cfg.max_minutes or 0)
+            return self._run_started + max_min * 60.0 if max_min > 0 else None
 
     def _reserve_call(self) -> bool:
         """Count one agent call against the budget; False (and remember why) if none is left."""
@@ -473,6 +480,8 @@ class Conductor:
         """Wait for the earliest known quota reset when every available worker is capped."""
         excluded = set(exclude or ())
         while not self.stopping:
+            if self._budget_hit():
+                return None
             latest_resets = ledger.active_quota_resets()
             now = time.time()
             with self.lock:
@@ -509,7 +518,12 @@ class Conductor:
                         resets.append(reset_val)
             if not resets:
                 return None
+            if self._budget_hit() or self.stopping:
+                return None
             reset_at = min(resets)
+            budget_end = self._budget_end()
+            if budget_end is not None and reset_at >= budget_end:
+                return None
             delay = max(0.0, reset_at - time.time())
             if delay <= 0:
                 continue
@@ -518,6 +532,8 @@ class Conductor:
             except (OSError, OverflowError, ValueError):
                 reset_text = "soon"
             self.say(f"{BADGE_WARN} Work queued until an agent's usage resets at {reset_text}; waiting (Ctrl-C to pause).")
+            if budget_end is not None:
+                delay = min(delay, max(0.0, budget_end - time.time()))
             time.sleep(min(30.0, delay))
         return None
 
@@ -749,6 +765,8 @@ class Conductor:
             res = self.run_verify(Task(id="final", title="final", assignee="", instructions="", verify=cmd))
             if res is not None:
                 checks.append((cmd, res))
+            else:
+                checks.append((cmd, (126, "verification command refused or missing target path", "")))
         if checks:
             passed = sum(1 for _, r in checks if r[0] == 0)
             self.say(f"{BADGE_INFO} re-ran {len(checks)} verify command(s) on the finished project: {passed} passed")
@@ -934,6 +952,15 @@ class Conductor:
                 self.phase = "stopped"
                 self.save_state()
             self.say(f"\n{BADGE_WARN} Stopped. Progress is saved; continue with: omnicli resume {shlex.quote(str(self.dir))}")
+            return 130
+
+        if self.stopping:
+            with self.lock:
+                for t in self.tasks:
+                    if t.status == "running":
+                        t.status = "pending"
+                self.phase = "stopped"
+                self.save_state()
             return 130
 
         self.phase = "complete" if self.final.get("complete") else "incomplete"

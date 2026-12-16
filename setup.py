@@ -32,6 +32,9 @@ else:
     readme_path = ROOT / str(readme_name)
     authors = proj.get("authors") or []
     author_name = authors[0].get("name", "") if authors and isinstance(authors[0], dict) else ""
+    lic_raw = proj.get("license")
+    license_text = lic_raw.get("text", "MIT") if isinstance(lic_raw, dict) else str(lic_raw or "MIT")
+    urls = proj.get("urls") or {}
 
     setuptools.setup(
         name=proj.get("name", "omnicli"),
@@ -40,8 +43,9 @@ else:
         long_description=readme_path.read_text(encoding="utf-8") if readme_path.is_file() else "",
         long_description_content_type="text/markdown",
         author=author_name,
-        license="MIT",
-        url=(proj.get("urls") or {}).get("Homepage", "https://github.com/Kartik-99999/mniCLI"),
+        license=license_text,
+        url=urls.get("Homepage", "https://github.com/Kartik-99999/mniCLI"),
+        project_urls=urls,
         python_requires=proj.get("requires-python", ">=3.9"),
         classifiers=proj.get("classifiers") or [],
         packages=setuptools.find_packages(include=["omnicli*"]),

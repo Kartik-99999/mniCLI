@@ -185,10 +185,10 @@ def show_entries(entries: List[Dict], streams: Sequence[str], tail: Optional[int
         return
     for e in entries:
         rec = records.get(e["stem"])
-        header = entry_header(e, rec, _in_progress(e, state, all_entries))
+        header = security.sanitize_terminal_text(entry_header(e, rec, _in_progress(e, state, all_entries)))
         print(c_bold(c_cyan("━━ " + header)))
         for line in _detail_lines(rec):
-            print(c_dim("   " + line))
+            print(c_dim("   " + security.sanitize_terminal_text(line)))
         for s in streams:
             if len(streams) > 1:
                 print(c_dim(f"── {STREAM_LABEL[s]} ──"))
@@ -238,7 +238,7 @@ def follow_logs(pick: Callable[[], Optional[Dict]], logs_dir: Path, stream: str 
                 initial = first_entry  # --tail trims only what existed before we started
                 first_entry = False
                 waiting_note = False
-                emit(c_bold(c_cyan("━━ " + header(current))) + "\n")
+                emit(c_bold(c_cyan("━━ " + security.sanitize_terminal_text(header(current)))) + "\n")
             elif current is None and not waiting_note:
                 emit(c_dim("(no logs yet - waiting for the first AI call)") + "\n")
                 waiting_note = True
