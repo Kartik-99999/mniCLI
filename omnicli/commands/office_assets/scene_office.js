@@ -101,7 +101,7 @@
     ".ofc .ofc-zzz text{font-weight:800;fill:#5b6b82;stroke:#fffdf8;stroke-width:3px;paint-order:stroke;opacity:.85;animation:ofc-z 3s ease-out infinite;transform-box:fill-box;transform-origin:50% 50%}",
     ".ofc .ofc-zzz .z2{animation-delay:1s}.ofc .ofc-zzz .z3{animation-delay:2s}",
     "@keyframes ofc-z{0%{opacity:0;transform:translate(-10px,16px) scale(.6)}25%{opacity:.9}100%{opacity:0;transform:translate(6px,-14px) scale(1.15)}}",
-    ".ofc .ofc-dots circle{fill:var(--waiting);animation:ofc-dot 1.4s ease-in-out infinite}",
+    ".ofc .ofc-dots circle{fill:#b8760b;animation:ofc-dot 1.4s ease-in-out infinite}",
     ".ofc .ofc-dots .d2{animation-delay:.2s}.ofc .ofc-dots .d3{animation-delay:.4s}",
     "@keyframes ofc-dot{0%,60%,100%{opacity:.35}30%{opacity:1}}",
     /* monitors */
@@ -303,7 +303,7 @@
     for (var i = 0; i < 3; i++) {
       var x = 324 + i * 100;
       if (i) S("rect", { x: x - 4, y: 62, width: 1.5, height: 130, fill: "#e5dccd" }, g);
-      var head = T({ x: x + 4, y: 76, "font-size": 11, "font-weight": 600, fill: "#6b7686" }, g, names[i]);
+      var head = T({ x: x + 4, y: 76, "font-size": 11, "font-weight": 600, fill: "#535e6e" }, g, names[i]);
       cols.push({ x: x, head: head, name: names[i], notes: S("g", {}, g), n: -1, f: -1 });
     }
     var ribbon = S("g", { "class": "done-ribbon" }, g);
@@ -348,7 +348,7 @@
         S("rect", { x: nx + 4, y: ny + 12, width: 11, height: 2, fill: "#00000022" }, note);
         S("circle", { cx: nx + 13, cy: ny + 2, r: 1.8, fill: "#d4614f" }, note);
       }
-      if (n + f > 12) T({ x: col.x + 88, y: 192, "text-anchor": "end", "font-size": 10, fill: "#6b7686" }, col.notes, "+" + (n + f - 12));
+      if (n + f > 12) T({ x: col.x + 88, y: 192, "text-anchor": "end", "font-size": 10, fill: "#535e6e" }, col.notes, "+" + (n + f - 12));
     });
   }
 
@@ -593,7 +593,7 @@
     T({ "class": "z3", x: 61, y: -107, "font-size": 20 }, zzz, "Z");
     inner.appendChild(A.tag(a.character.name));
     var dots = S("g", { "class": "ofc-dots" }, inner);
-    S("rect", { x: -17, y: -146, width: 34, height: 17, rx: 8.5, fill: "#ffffff", stroke: "var(--waiting)", "stroke-width": 1.5 }, dots);
+    S("rect", { x: -17, y: -146, width: 34, height: 17, rx: 8.5, fill: "#ffffff", stroke: "#b8760b", "stroke-width": 1.5 }, dots);
     [-8, 0, 8].forEach(function (dx, i) { S("circle", { "class": "d" + (i + 1), cx: dx, cy: -137.5, r: 2.4 }, dots); });
     var bub = S("g", {}, inner);
     return { id: a.id, g: g, fx: fx, person: person, lbl: lbl, bub: bub, a: a, key: null, first: true,

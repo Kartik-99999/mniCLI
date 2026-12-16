@@ -4,10 +4,11 @@ import datetime
 import json
 import random
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-from omnicli import agents, runs, settings, workflows
+from omnicli import agents, runs, security, settings, workflows
 from omnicli.conductor import MAX_DIFF_CHARS, Task, TeamConfig, build_worker_prompt
 from omnicli.ui import BADGE_INFO, c_bold, c_cyan
 
@@ -36,7 +37,15 @@ def anonymize_candidates(results, rng=None):
 
 
 def _git(root, *args, **kwargs):
-    return subprocess.run(["git"] + list(args), cwd=str(root), capture_output=True, text=True, **kwargs)
+    env = kwargs.pop("env", None) or security.safe_git_env()
+    return subprocess.run(
+        security.safe_git_argv(*args),
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
 
 
 def run_arena(ref, task_id, agent_names, lead=None):
@@ -49,6 +58,11 @@ def run_arena(ref, task_id, agent_names, lead=None):
     state = runs.load_state(project)
     if not state or not isinstance(state.get("tasks"), list):
         raise ValueError("the selected run has no readable task plan")
+    try:
+        state, _state_warns = security.validate_loaded_state(state, project)
+    except security.SecurityError as ex:
+        raise ValueError("unsafe saved run state: {}".format(ex))
+    safe_task_id = security.sanitize_id_token(task_id, fallback="task")
     task_index = next((i for i, row in enumerate(state["tasks"]) if row.get("id") == task_id), None)
     if task_index is None:
         raise ValueError("task {!r} is not in this run".format(task_id))
@@ -89,8 +103,14 @@ def run_arena(ref, task_id, agent_names, lead=None):
     if missing:
         raise ValueError("arena agents are unavailable: {}".format(", ".join(missing)))
 
-    arena_root = root / ".omnicli" / "team" / "arena" / str(int(time.time()))
-    arena_root.mkdir(parents=True, exist_ok=False)
+    arena_base = security.ensure_private_dir(root / ".omnicli" / "team" / "arena", mode=0o700)
+    arena_stamp = str(int(time.time()))
+    arena_root = arena_base / arena_stamp
+    suffix = 1
+    while arena_root.exists() or arena_root.is_symlink():
+        arena_root = arena_base / f"{arena_stamp}-{suffix}"
+        suffix += 1
+    security.ensure_private_dir(arena_root, mode=0o700)
     results = []
     preserve = []
     try:
@@ -128,7 +148,7 @@ def run_arena(ref, task_id, agent_names, lead=None):
             spec = conductor.specs[name]
             run = agents.run_agent(spec, prompt, "edit", str(workspace),
                                    timeout=cfg.task_timeout_min * 60,
-                                   log_path=conductor.logs / "arena-{}-{}.md".format(task_id, index + 1),
+                                   log_path=conductor.logs / "arena-{}-{}.md".format(safe_task_id, index + 1),
                                    meta={"kind": "task", "run_dir": str(project), "task_id": task_id})
             # Freeze the proposal before running the checks so their generated files never enter the patch.
             add = _git(worktree, "add", "-A")
@@ -158,7 +178,7 @@ def run_arena(ref, task_id, agent_names, lead=None):
             required.add(agents_task.verify)
         eligible = workflows.strongest_candidates(blind, required)
         if not eligible:
-            reasons = ["{}: {}".format(label, row.get("error") or str(row.get("issues")))
+            reasons = ["{}: {}".format(label, security.sanitize_terminal_text(str(row.get("error") or row.get("issues"))))
                        for label, row in blind.items()]
             raise ValueError("no eligible arena candidate; " + " | ".join(reasons))
         prompt_rows = []
@@ -201,11 +221,15 @@ USER WORKFLOWS:
             raise ValueError("could not prepare the winning changes: {}".format((made.stderr or made.stdout).strip()))
         patch = made.stdout
         if patch:
+            # Verify no symlink is staged in the winning tree before applying (handles R/C 3-token renames)
+            raw_proc = _git(root, "diff", "--raw", "-z", "HEAD", chosen["tree"])
+            if raw_proc.returncode:
+                raise ValueError("could not inspect winning tree entries for symlink safety")
+            _reject_diff_symlinks(raw_proc.stdout)
             applied = _git(root, "apply", "--index", "--binary", "-", input=patch)
             if applied.returncode:
                 raise ValueError("could not apply the winning patch: {}".format((applied.stderr or applied.stdout).strip()))
-        result_dir = project / ".omnicli" / "team" / "arena-results"
-        result_dir.mkdir(parents=True, exist_ok=True)
+        result_dir = security.ensure_private_dir(project / ".omnicli" / "team" / "arena-results", mode=0o700)
         record = {"task": task_id, "base": head_id, "undid_task_commit": task_commit or "",
                   "winner": chosen["agent"], "blind_label": chosen_label, "winner_tree": chosen["tree"],
                   "preserved_checks": preserve,
@@ -216,8 +240,12 @@ USER WORKFLOWS:
                                   "issues": row.get("issues", {}),
                                   "error": row.get("error", ""), "summary": row.get("summary", "")[:2000]}
                                  for label, row in blind.items()]}
-        (result_dir / "{}.json".format(datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))).write_text(
-            json.dumps(record, indent=2), encoding="utf-8")
+        security.atomic_write_json(
+            result_dir / "{}.json".format(datetime.datetime.now().strftime("%Y%m%d-%H%M%S")),
+            record,
+            mode=0o600,
+            private_parent=True,
+        )
         return record
     finally:
         for name in ["baseline"] + ["candidate-{}".format(i + 1) for i in range(len(agent_names))]:
@@ -226,12 +254,31 @@ USER WORKFLOWS:
                 _git(root, "worktree", "remove", "--force", str(worktree))
 
 
+def _reject_diff_symlinks(raw_tree: str) -> None:
+    """Refuse staging symlink creations or renames inside arena diffs (handles R/C 3-token records)."""
+    toks = [t for t in raw_tree.split("\0") if t]
+    idx = 0
+    while idx < len(toks):
+        tok = toks[idx]
+        if not tok.startswith(":"):
+            idx += 1
+            continue
+        parts = tok[1:].split()
+        status_tok = parts[4] if len(parts) >= 5 else ""
+        is_rename_or_copy = bool(status_tok and status_tok[0] in ("R", "C"))
+        path_idx = idx + (2 if is_rename_or_copy else 1)
+        step = 3 if is_rename_or_copy else 2
+        if path_idx < len(toks) and len(parts) >= 2 and (parts[1] == "120000" or parts[0] == "120000"):
+            raise ValueError("refusing symlink modification in arena patch: {}".format(toks[path_idx]))
+        idx += step
+
+
 def handler(args):
     names = [name.strip().lower() for name in args.agents.split(",") if name.strip()]
     try:
         result = run_arena(args.ref, args.task, names, getattr(args, "lead", None))
     except (ValueError, OSError) as ex:
-        print("Arena error: {}".format(ex))
+        print("Arena error: {}".format(ex), file=sys.stderr)
         return 1
     print("{} Candidate {} won the blind bake-off; its changes are staged in the project.".format(
         c_bold(BADGE_INFO), c_cyan(result["blind_label"])))

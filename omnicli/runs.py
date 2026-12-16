@@ -21,13 +21,13 @@ Record fields:
   pid            int    process id while phase == "running", else 0
 """
 
-import json
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from omnicli import security, storage
 from omnicli.paths import project_state_dir, runs_registry_path
 
 _lock = threading.Lock()
@@ -35,20 +35,62 @@ _lock = threading.Lock()
 UNFINISHED_PHASES = ("planning", "planned", "running", "stopped", "incomplete", "failed")
 
 
-def _load() -> Dict[str, Dict]:
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
     try:
-        data = json.loads(runs_registry_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_record(key: str, raw: Dict) -> Optional[Dict]:
+    if not isinstance(raw, dict):
+        return None
+    d = str(raw.get("dir") or key or "").strip()
+    if not d:
+        return None
+    workers_raw = raw.get("workers")
+    workers = [str(w) for w in workers_raw] if isinstance(workers_raw, list) else []
+    out = dict(raw)
+    out["dir"] = d
+    out["goal"] = str(raw.get("goal") or "")
+    out["project_name"] = str(raw.get("project_name") or Path(d).name)
+    out["phase"] = str(raw.get("phase") or "planned")
+    out["lead"] = str(raw.get("lead") or "")
+    out["workers"] = workers
+    out["tasks_total"] = _safe_int(raw.get("tasks_total"), 0)
+    out["tasks_done"] = _safe_int(raw.get("tasks_done"), 0)
+    out["tasks_failed"] = _safe_int(raw.get("tasks_failed"), 0)
+    out["round"] = _safe_int(raw.get("round"), 1)
+    out["started_at"] = _safe_float(raw.get("started_at"), 0.0)
+    out["updated_at"] = _safe_float(raw.get("updated_at"), 0.0)
+    out["pid"] = _safe_int(raw.get("pid"), 0)
+    return out
+
+
+def _load() -> Dict[str, Dict]:
+    data, _warn = storage.read_json_object(runs_registry_path(), quarantine_corrupt=False)
+    out: Dict[str, Dict] = {}
+    for k, v in data.items():
+        norm = _normalize_record(str(k), v)
+        if norm is not None:
+            out[str(k)] = norm
+    return out
 
 
 def _save(data: Dict[str, Dict]) -> None:
     path = runs_registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    security.atomic_write_json(path, data, mode=0o600, private_parent=True)
 
 
 def register_run(record: Dict) -> None:
@@ -56,12 +98,16 @@ def register_run(record: Dict) -> None:
     try:
         d = str(Path(record["dir"]).expanduser().resolve())
         with _lock:
-            data = _load()
-            merged = dict(data.get(d, {}), **record)
-            merged["dir"] = d
-            merged["updated_at"] = time.time()
-            data[d] = merged
-            _save(data)
+            def _update(data: Dict) -> None:
+                prev = data.get(d) if isinstance(data.get(d), dict) else {}
+                merged = dict(prev, **record)
+                merged["dir"] = d
+                merged["updated_at"] = time.time()
+                norm = _normalize_record(d, merged)
+                if norm is not None:
+                    data[d] = norm
+
+            storage.update_json_locked(runs_registry_path(), _update)
     except Exception:
         pass
 
@@ -69,24 +115,31 @@ def register_run(record: Dict) -> None:
 def forget_run(project_dir) -> bool:
     d = str(Path(project_dir).expanduser().resolve())
     with _lock:
-        data = _load()
-        if d in data:
-            del data[d]
-            _save(data)
-            return True
-    return False
+        def _rm(data: Dict) -> bool:
+            if d in data:
+                del data[d]
+                return True
+            return False
+
+        return storage.update_json_locked(runs_registry_path(), _rm)
 
 
 def pid_alive(pid: int) -> bool:
-    if not pid:
+    if not pid or isinstance(pid, bool):
         return False
     try:
-        os.kill(int(pid), 0)
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        os.kill(p, 0)
         return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return False
     except Exception:
         return False
 
@@ -139,8 +192,13 @@ def find_run(ref: str) -> Optional[Dict]:
 
 
 def load_state(project_dir) -> Optional[Dict]:
-    """Read a run's state.json (None if missing/corrupt)."""
+    """Read a run's state.json safely (None if missing, symlinked, or corrupt)."""
     try:
-        return json.loads((project_state_dir(project_dir) / "state.json").read_text(encoding="utf-8"))
+        sdir = project_state_dir(project_dir)
+        path = sdir / "state.json"
+        if not path.exists():
+            return None
+        data, warn = storage.read_json_object(path, quarantine_corrupt=False, max_bytes=10_000_000, root=sdir)
+        return data if (data and not warn) else None
     except Exception:
         return None

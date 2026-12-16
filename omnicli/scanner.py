@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from omnicli import paths
+from omnicli import paths, security
 from omnicli.models import CliCategory, CliTool
 
 # Known CLI metadata catalog: (name, category, version_arg, description, alternatives)
@@ -107,7 +107,8 @@ class CliScanner:
     def _load_cache(self) -> bool:
         if self.cache_path.exists():
             try:
-                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                text, _t, _s = security.safe_read_text(self.cache_path, max_bytes=2_000_000, reject_symlinks=True)
+                data = json.loads(text)
                 self.tools = {k: CliTool.from_dict(v) for k, v in data.get("tools", {}).items()}
                 return True
             except Exception:
@@ -116,11 +117,10 @@ class CliScanner:
 
     def save_cache(self):
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 "tools": {k: v.to_dict() for k, v in self.tools.items()}
             }
-            self.cache_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            security.atomic_write_json(self.cache_path, data, mode=0o600, private_parent=True)
         except Exception:
             pass
 
@@ -146,6 +146,7 @@ class CliScanner:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=security.filtered_env(),
                 text=True,
                 timeout=3.0,
             )

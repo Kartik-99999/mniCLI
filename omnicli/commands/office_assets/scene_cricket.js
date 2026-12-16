@@ -225,6 +225,9 @@
       ".ck-a.ck-seated .ck-tagw{transform:translateY(15px)}.ck-a.ck-seated.ck-alt .ck-tagw{transform:translateY(-9px)}",
       ".ck-a.ck-block .p-arm-l{transform:rotate(-10deg)}.ck-a.ck-block .ck-tagw{transform:translate(-32px,4px)}",
       ".ck-a.ck-cheer .ck-tagw{transform:translateY(-24px)}.ck-a.ck-cheer.ck-alt .ck-tagw{transform:translateY(-46px)}",
+      ".ck-tagw{transform-box:view-box;transform-origin:0 -100px}",
+      ".ck-chip{transform-box:fill-box;transform-origin:center;transform:scale(var(--ls,1))}",
+      "@media (max-width:640px){.ck-scene{--ls:1.3}.ck-tagw .oo-tag{transform-box:view-box;transform-origin:0 -108px;transform:scale(var(--ls,1))}}",
       // props follow the shared walking cycle (same keyframes + timing as the arms in office.css)
       ".ck-a .person.is-walking .ck-p-bat,.ck-a .person.is-walking .ck-p-trophy{animation:oo-swing .6s ease-in-out infinite alternate-reverse}",
       ".ck-a .person.is-walking .ck-p-cup,.ck-a .person.is-walking .ck-p-flag{animation:oo-swing .6s ease-in-out infinite alternate}",
@@ -232,7 +235,7 @@
       ".ck-a.ck-runner .person.is-walking .p-limb,.ck-a.ck-runner .person.is-walking .ck-p-bat{animation-duration:.3s}",
       ".ck-a.ck-runner .person.is-walking .p-body,.ck-a.ck-runner .person.is-walking .ck-onbody{animation-duration:.15s}",
       ".ck-chip rect{fill:#fffdf8;stroke:var(--c);stroke-width:1.4}",
-      ".ck-chip text{font-size:10.5px;font-weight:700;fill:var(--c)}",
+      ".ck-chip text{font-size:10.5px;font-weight:700;fill:var(--c-ink,var(--c))}",
       ".ck-board text{font-weight:700}",
       // ball
       ".ck-ball{display:none}.ck-ball.ck-on{display:inline}",
@@ -431,7 +434,7 @@
     e.board = S("g", { "class": "ck-prop ck-board", transform: "translate(28,0)" }, extra);
     S("rect", { x: 30, y: -42, width: 3, height: 42, fill: "#6b5a48" }, e.board);
     S("rect", { x: -2, y: -82, width: 92, height: 40, rx: 5, fill: "#fffaf0", stroke: "var(--blocked)", "stroke-width": 2 }, e.board);
-    e.boardT1 = S("text", { x: 44, y: -66, "text-anchor": "middle", "font-size": 12, fill: "var(--blocked)" }, e.board);
+    e.boardT1 = S("text", { x: 44, y: -66, "text-anchor": "middle", "font-size": 12, fill: "var(--blocked-ink)" }, e.board);
     e.boardT2 = S("text", { x: 44, y: -51, "text-anchor": "middle", "font-size": 9.5, fill: "#4f5d70" }, e.board);
     buildPerson(e, a.character);
     return e;
@@ -443,9 +446,10 @@
     e.tagw.textContent = "";
     e.tagw.appendChild(st.api.tag(text));
   }
-  function setChip(e, text, color) {
+  function setChip(e, text, color, inkColor) {
     e.chip.style.display = text ? "" : "none";
     e.chip.style.setProperty("--c", color || "var(--free)");
+    e.chip.style.setProperty("--c-ink", inkColor || (color ? color.replace(")", "-ink)") : "var(--free-ink)"));
     if (!text || e.chipText === text) return;
     e.chipText = text;
     e.chipLabel.textContent = text;

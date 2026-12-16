@@ -8,22 +8,25 @@ import base64
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from omnicli import security
 from omnicli.models import Pipeline, Step
 from omnicli.scanner import CliScanner
 
 
 def b64_write_cmd(filepath: str, content: str) -> str:
-    """Generates a shell-safe python one-liner to write file contents via base64."""
+    """Generates a shell- and Python-injection-safe one-liner to write file contents via base64."""
     encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    return (
-        f"python3 -c \"import base64, pathlib; "
-        f"p = pathlib.Path(r'{filepath}'); "
-        f"p.parent.mkdir(parents=True, exist_ok=True); "
-        f"p.write_bytes(base64.b64decode('{encoded}'))\""
+    py = (
+        "import base64, pathlib, sys; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        "p.write_bytes(base64.b64decode(sys.argv[2]))"
     )
+    return f"python3 -c {shlex.quote(py)} {shlex.quote(str(filepath))} {shlex.quote(encoded)}"
 
 
 class ProjectPlanner:
@@ -67,15 +70,18 @@ class ProjectPlanner:
 
         # If user passed explicit chain arrow notation
         if "->" in intent:
-            return self.parse_chain_notation(intent, pipeline_name=project_name or "cli-chain")
+            safe_chain_name = security.validate_safe_id(project_name, "pipeline_name") if project_name else "cli-chain"
+            return self.parse_chain_notation(intent, pipeline_name=safe_chain_name)
 
-        # Determine project name
+        # Determine and strictly validate project name against traversal / shell injection
         if not project_name:
             m = re.search(r"(?:name|project|called|app)\s+([a-zA-Z0-9_\-]+)", intent, re.IGNORECASE)
             project_name = m.group(1) if m else "my-omni-project"
+        project_name = security.validate_safe_id(project_name, "project_name")
 
         base_dir = Path(target_dir or os.getcwd()).resolve()
-        proj_dir = base_dir / project_name if base_dir.name != project_name else base_dir
+        candidate_dir = base_dir / project_name if base_dir.name != project_name else base_dir
+        proj_dir = security.resolve_within(base_dir, candidate_dir, allow_root=True, reject_symlinks=False)
 
         # Identify requested stacks
         has_react = any(w in intent_lower for w in ["react", "vite", "frontend", "next", "ui"])
@@ -161,6 +167,13 @@ class ProjectPlanner:
     ) -> Pipeline:
         steps = []
         p_str = str(proj_dir)
+        q_proj = shlex.quote(p_str)
+        q_be = shlex.quote(f"{p_str}/backend")
+        q_fe = shlex.quote(f"{p_str}/frontend")
+        q_venv = shlex.quote(f"{p_str}/backend/.venv")
+        q_pip = shlex.quote(f"{p_str}/backend/.venv/bin/pip")
+        q_reqs = shlex.quote(f"{p_str}/backend/requirements.txt")
+        q_py = shlex.quote(python_bin)
 
         # 1. Directory creation
         steps.append(
@@ -168,7 +181,7 @@ class ProjectPlanner:
                 id="init_dirs",
                 name="Create Project Structure",
                 cli="mkdir",
-                command=f"mkdir -p '{p_str}/backend' '{p_str}/frontend'",
+                command=f"mkdir -p {q_be} {q_fe}",
                 description="Scaffold root, backend and frontend directories",
             )
         )
@@ -179,7 +192,7 @@ class ProjectPlanner:
                 id="python_venv",
                 name="Setup Python Virtual Environment",
                 cli=python_bin,
-                command=f"{python_bin} -m venv '{p_str}/backend/.venv'",
+                command=f"{q_py} -m venv {q_venv}",
                 description=f"Create virtual environment using {python_bin}",
                 depends_on=["init_dirs"],
             )
@@ -218,7 +231,7 @@ class ProjectPlanner:
                 id="pip_install",
                 name="Install Python Backend Dependencies",
                 cli=f"{p_str}/backend/.venv/bin/pip",
-                command=f"'{p_str}/backend/.venv/bin/pip' install -r '{p_str}/backend/requirements.txt'",
+                command=f"{q_pip} install -r {q_reqs}",
                 description="Install FastAPI, Uvicorn, and Pytest via pip",
                 depends_on=["backend_scaffold"],
                 allow_failure=True,
@@ -330,7 +343,7 @@ class ProjectPlanner:
                 id="mkdir",
                 name="Create Project Directory",
                 cli="mkdir",
-                command=f"mkdir -p '{p_str}/src' '{p_str}/tests'",
+                command=f"mkdir -p {shlex.quote(f'{p_str}/src')} {shlex.quote(f'{p_str}/tests')}",
                 description="Scaffold src/ and tests/ directories",
             )
         )
@@ -341,7 +354,7 @@ class ProjectPlanner:
                 id="venv",
                 name="Setup Virtual Environment",
                 cli=python_bin,
-                command=f"{python_bin} -m venv '{p_str}/.venv'",
+                command=f"{shlex.quote(python_bin)} -m venv {shlex.quote(f'{p_str}/.venv')}",
                 description=f"Initialize isolated virtualenv with {python_bin}",
                 depends_on=["mkdir"],
             )
@@ -403,7 +416,7 @@ class ProjectPlanner:
                 id="pip_install",
                 name="Install Requirements via Pip",
                 cli=f"{p_str}/.venv/bin/pip",
-                command=f"'{p_str}/.venv/bin/pip' install -r '{p_str}/requirements.txt'",
+                command=f"{shlex.quote(f'{p_str}/.venv/bin/pip')} install -r {shlex.quote(f'{p_str}/requirements.txt')}",
                 description="Install dependencies in local virtualenv",
                 depends_on=["venv", "scaffold_code"],
                 allow_failure=True,
@@ -417,7 +430,7 @@ class ProjectPlanner:
                 name="Execute Automated Unit Tests",
                 cli=f"{p_str}/.venv/bin/pytest",
                 cwd=p_str,
-                command=f"'{p_str}/.venv/bin/pytest' tests/",
+                command=f"{shlex.quote(f'{p_str}/.venv/bin/pytest')} tests/",
                 fallback_command="python3 -m unittest discover tests/",
                 description="Run pytest suite to verify project code",
                 depends_on=["pip_install"],
@@ -492,7 +505,7 @@ class ProjectPlanner:
                 name="Scaffold React Vite Application",
                 cli="npx",
                 cwd=parent_dir,
-                command=f"npx --yes create-vite@latest '{base_name}' --template react",
+                command=f"npx --yes create-vite@latest {shlex.quote(base_name)} --template react",
                 description="Initialize modern React + Vite application",
             )
         )
@@ -504,7 +517,7 @@ class ProjectPlanner:
                 name=f"Install Dependencies ({node_pkg})",
                 cli=node_pkg,
                 cwd=p_str,
-                command=f"{node_pkg} install",
+                command=f"{shlex.quote(node_pkg)} install",
                 description=f"Run {node_pkg} install",
                 depends_on=["create_app"],
             )
@@ -517,7 +530,7 @@ class ProjectPlanner:
                 name="Run Production Build Test",
                 cli=node_pkg,
                 cwd=p_str,
-                command=f"{node_pkg} run build",
+                command=f"{shlex.quote(node_pkg)} run build",
                 description="Verify build compiles successfully",
                 depends_on=["install_deps"],
             )
@@ -561,6 +574,7 @@ class ProjectPlanner:
             "CMD [\"cat\", \"message.txt\"]\n"
         )
         cmd_df = b64_write_cmd(f"{p_str}/Dockerfile", dockerfile_content)
+        docker_tag = re.sub(r"[^a-z0-9._-]+", "-", project_name.lower()).strip(".-") or "omnicli-app"
 
         steps.append(
             Step(
@@ -568,7 +582,7 @@ class ProjectPlanner:
                 name="Ensure Dockerfile Exists",
                 cli="python3",
                 cwd=p_str,
-                command=f"test -f '{p_str}/Dockerfile' || ({cmd_df})",
+                command=f"test -f {shlex.quote(f'{p_str}/Dockerfile')} || ({cmd_df})",
                 description="Check or scaffold Dockerfile",
             )
         )
@@ -579,7 +593,7 @@ class ProjectPlanner:
                 name="Build Docker Container Image",
                 cli="docker",
                 cwd=p_str,
-                command=f"docker build -t {project_name}:latest .",
+                command=f"docker build -t {shlex.quote(f'{docker_tag}:latest')} .",
                 description="Compile and tag container image",
                 depends_on=["ensure_dockerfile"],
             )
@@ -591,7 +605,7 @@ class ProjectPlanner:
                 name="Test Container Execution",
                 cli="docker",
                 cwd=p_str,
-                command=f"docker run --rm {project_name}:latest",
+                command=f"docker run --rm {shlex.quote(f'{docker_tag}:latest')}",
                 description="Run container and verify output",
                 depends_on=["docker_build"],
             )
@@ -619,7 +633,7 @@ class ProjectPlanner:
                 id="init_project",
                 name="Create Project Workspace",
                 cli="mkdir",
-                command=f"mkdir -p '{p_str}'",
+                command=f"mkdir -p {shlex.quote(p_str)}",
                 description="Create root directory",
             )
         )

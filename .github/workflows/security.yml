@@ -1,0 +1,169 @@
+name: Security & Eval Verification
+
+on:
+  push:
+    branches: [main, master, "engineering/**"]
+    paths:
+      - "omnicli/security.py"
+      - "omnicli/safecmd.py"
+      - "omnicli/runtime_proc.py"
+      - "omnicli/storage.py"
+      - "omnicli/budgets.py"
+      - "omnicli/evals.py"
+      - "omnicli/engine.py"
+      - "omnicli/context.py"
+      - "omnicli/dag.py"
+      - "omnicli/ledger.py"
+      - "omnicli/settings.py"
+      - "omnicli/runs.py"
+      - "omnicli/agents.py"
+      - "omnicli/conductor*.py"
+      - "omnicli/commands/office.py"
+      - "omnicli/commands/office_assets/**"
+      - "omnicli/commands/export.py"
+      - "omnicli/commands/_export_gather.py"
+      - "omnicli/commands/_doctor_checks.py"
+      - "omnicli/commands/_chat_prompt.py"
+      - "omnicli/commands/arena.py"
+      - "omnicli/commands/chat.py"
+      - "omnicli/commands/logs.py"
+      - "omnicli/commands/review.py"
+      - "omnicli/commands/sessions.py"
+      - "omnicli/commands/status.py"
+      - "omnicli/commands/undo.py"
+      - "omnicli/commands/visual.py"
+      - "scripts/ci_checks.py"
+      - "tests/test_security.py"
+      - "tests/test_safecmd.py"
+      - "tests/test_runtime_proc.py"
+      - "tests/test_evals.py"
+      - "tests/test_core_hardening_coverage.py"
+      - "tests/test_m10_release_assurance.py"
+      - "tests/test_ci_workflows.py"
+      - ".github/workflows/**"
+  pull_request:
+    branches: [main, master, "engineering/**"]
+    paths:
+      - "omnicli/security.py"
+      - "omnicli/safecmd.py"
+      - "omnicli/runtime_proc.py"
+      - "omnicli/storage.py"
+      - "omnicli/budgets.py"
+      - "omnicli/evals.py"
+      - "omnicli/engine.py"
+      - "omnicli/context.py"
+      - "omnicli/dag.py"
+      - "omnicli/ledger.py"
+      - "omnicli/settings.py"
+      - "omnicli/runs.py"
+      - "omnicli/agents.py"
+      - "omnicli/conductor*.py"
+      - "omnicli/commands/office.py"
+      - "omnicli/commands/office_assets/**"
+      - "omnicli/commands/export.py"
+      - "omnicli/commands/_export_gather.py"
+      - "omnicli/commands/_doctor_checks.py"
+      - "omnicli/commands/_chat_prompt.py"
+      - "omnicli/commands/arena.py"
+      - "omnicli/commands/chat.py"
+      - "omnicli/commands/logs.py"
+      - "omnicli/commands/review.py"
+      - "omnicli/commands/sessions.py"
+      - "omnicli/commands/status.py"
+      - "omnicli/commands/undo.py"
+      - "omnicli/commands/visual.py"
+      - "scripts/ci_checks.py"
+      - "tests/test_security.py"
+      - "tests/test_safecmd.py"
+      - "tests/test_runtime_proc.py"
+      - "tests/test_evals.py"
+      - "tests/test_core_hardening_coverage.py"
+      - "tests/test_m10_release_assurance.py"
+      - "tests/test_ci_workflows.py"
+      - ".github/workflows/**"
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-and-evals:
+    name: Security & Offline Evals (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.12"]
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install and verify Linux bubblewrap sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if ! bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- /bin/true >/dev/null 2>&1; then
+            if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+              if [ -e /etc/apparmor.d/abi/4.0 ] && command -v apparmor_parser >/dev/null 2>&1 && ! ls /etc/apparmor.d/*bwrap* >/dev/null 2>&1; then
+                sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+                sudo apparmor_parser -r /etc/apparmor.d/bwrap
+              else
+                sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+              fi
+            fi
+          fi
+          bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- /bin/true
+
+      - name: Audit workflows, AST Py3.9 compat, zero deps, and secret scan
+        run: python scripts/ci_checks.py
+
+      - name: Run targeted security, runtime, and offline eval suites
+        run: |
+          OMNICLI_HOME="$(python -c 'import os, tempfile; print(os.path.realpath(tempfile.mkdtemp(prefix="omnicli-sec-home-")))')"
+          export OMNICLI_HOME
+          trap 'rm -rf "$OMNICLI_HOME"' EXIT
+          PYTHONPATH=. python -m unittest -v tests.test_security tests.test_safecmd tests.test_runtime_proc tests.test_evals tests.test_core_hardening_coverage tests.test_m10_release_assurance tests.test_ci_workflows
+
+      - name: Run routing simulation gate
+        run: |
+          OMNICLI_HOME="$(python -c 'import os, tempfile; print(os.path.realpath(tempfile.mkdtemp(prefix="omnicli-eval-home-")))')"
+          trap 'rm -rf "$OMNICLI_HOME"' EXIT
+          export OMNICLI_HOME
+          PYTHONPATH=. python -m omnicli.cli --no-banner eval --simulate-routing --no-save --json > "$RUNNER_TEMP/eval_gate.json"
+          python - <<'PY' "$RUNNER_TEMP/eval_gate.json"
+          import json, pathlib, sys
+          report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert report["source"] == "simulated", report
+          assert report["evidence_passed"] == report["total_scenarios"], report
+          PY

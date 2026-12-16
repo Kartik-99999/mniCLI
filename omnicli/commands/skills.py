@@ -20,16 +20,19 @@ def handler(args):
     if args.category:
         rows = [row for row in rows if row["category"] == args.category]
     if args.json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps(rows, indent=2, allow_nan=False))
         return 0
     if not rows:
         print("No completed task history yet. Run `omnicli team` to start building local skill rankings.")
         return 0
     display = [[c_bold(row["category"]), c_cyan(row["agent"]), str(row["tasks"]),
                 "{}/{} ({:.0%})".format(row["first_try"], row["tasks"], row["first_try_rate"]),
-                "{:.1f}".format(row["avg_revisions"]), "{:.1f}m".format(row["avg_seconds"] / 60)]
+                "{:.1f}".format(row["avg_revisions"]),
+                str(row.get("regressions", 0)),
+                "{:.2f}".format(float(row.get("evidence_score", 0.5))),
+                "{:.1f}m".format(row["avg_seconds"] / 60)]
                for row in rows]
-    print_table(["Category", "Agent", "Tasks", "First-pass", "Avg revisions", "Avg time"], display,
-                title="Local AI skill history")
+    print_table(["Category", "Agent", "Tasks", "First-pass", "Avg rev", "Regress", "Evidence", "Avg time"],
+                display, title="Local AI skill history")
     print(c_dim("Rankings stay in ~/.omnicli/skill_outcomes.jsonl; only aggregate stats are shared with the planning lead."))
     return 0

@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from omnicli import runs
+from omnicli import runs, security
 
 NAMES = ["pr", "pull-request"]
 
@@ -43,8 +43,8 @@ def create_pr(folder, state, base=None, title=None, body=None, draft=False):
         raise RuntimeError("GitHub CLI `gh` is not installed; install it and run `gh auth login` first")
     if not state:
         raise ValueError("no readable OmniCLI run state in {}".format(folder))
-    check = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=str(folder),
-                           capture_output=True, text=True)
+    check = subprocess.run(security.safe_git_argv("rev-parse", "--is-inside-work-tree"), cwd=str(folder),
+                           env=security.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if check.returncode or check.stdout.strip() != "true":
         raise ValueError("{} is not inside a Git repository".format(folder))
     goal = str(state.get("goal") or "OmniCLI project").strip()
@@ -70,7 +70,13 @@ def create_pr(folder, state, base=None, title=None, body=None, draft=False):
         command += ["--base", base]
     if draft:
         command.append("--draft")
-    return subprocess.run(command, cwd=str(folder), capture_output=True, text=True)
+    return subprocess.run(
+        command,
+        cwd=str(folder),
+        env=security.filtered_env(extra_names=("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GH_CONFIG_DIR")),
+        capture_output=True,
+        text=True,
+    )
 
 
 def handler(args):

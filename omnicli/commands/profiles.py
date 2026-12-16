@@ -1,6 +1,7 @@
 """Manage named team profiles."""
 
 import json
+import sys
 
 from omnicli import profiles as store
 
@@ -47,6 +48,6 @@ def handler(args):
             print("Deleted profile '{}'.".format(args.name))
             return 0
     except store.ProfileError as ex:
-        print("Profile error: {}".format(ex))
+        print("Profile error: {}".format(ex), file=sys.stderr)
         return 2
     return 2

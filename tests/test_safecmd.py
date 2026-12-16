@@ -17,20 +17,31 @@ from omnicli.safecmd import check_verify_command, sandbox_prefix, verify_allowed
 
 
 def _sandbox_is_usable():
-    """A sandbox-exec binary may exist while the enclosing runner forbids nested sandboxes."""
-    if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
-        return False
+    """Verify OS sandbox execution works (macOS sandbox-exec or Linux bwrap) in this runner."""
     import subprocess
+    true_bin = shutil.which("true") or "/usr/bin/true"
+    if sys.platform == "darwin":
+        if not shutil.which("sandbox-exec"):
+            return False
+    elif sys.platform.startswith("linux"):
+        if not shutil.which("bwrap"):
+            return False
+    else:
+        return False
     try:
         with tempfile.TemporaryDirectory() as d:
-            result = subprocess.run(sandbox_prefix(d) + ["/usr/bin/true"], cwd=d,
+            prefix = sandbox_prefix(d)
+            if not prefix:
+                return False
+            result = subprocess.run(prefix + [true_bin], cwd=d,
                                     capture_output=True, text=True, timeout=5)
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError, TypeError):
         return False
 
 
-MAC_SANDBOX_USABLE = _sandbox_is_usable()
+SANDBOX_USABLE = _sandbox_is_usable()
+MAC_SANDBOX_USABLE = SANDBOX_USABLE
 
 GOOD = [
     "python3 -m unittest -v test_clamp && test -s README.md",
@@ -87,21 +98,29 @@ class TestVerifyCommands(unittest.TestCase):
         (d / "node_modules" / ".bin" / "jest").write_text("")
         self.assertTrue(check_verify_command("npx jest", d)[0])
 
-    @unittest.skipUnless(MAC_SANDBOX_USABLE, "nested macOS sandbox is unavailable in this runner")
+    @unittest.skipUnless(SANDBOX_USABLE, "OS sandbox is unavailable or blocked in this runner")
     def test_sandbox_blocks_network_outside_writes_and_secret_reads(self):
+        import shlex
         import subprocess
         from omnicli.safecmd import sandbox_argv
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / ".git" / "hooks").mkdir(parents=True)
         outside = Path.home() / f"omnicli-sandbox-test-{os.getpid()}.txt"
+        self.addCleanup(lambda: outside.unlink() if outside.exists() else None)
         def run(cmd):
             return subprocess.run(sandbox_argv(cmd, d), cwd=d, capture_output=True, text=True, timeout=60)
         self.assertEqual(run("touch inside.txt").returncode, 0)
         self.assertTrue((d / "inside.txt").exists())
-        self.assertNotEqual(run(f"touch {outside}").returncode, 0)
+        self.assertNotEqual(run("touch .git/hooks/pwned").returncode, 0)
+        self.assertFalse((d / ".git" / "hooks" / "pwned").exists())
+        outside_res = run(f"touch {shlex.quote(str(outside))}")
         self.assertFalse(outside.exists())
-        net = run("python3 -c \"import socket; socket.create_connection(('1.1.1.1', 443), timeout=5)\"")
+        if sys.platform == "darwin":
+            self.assertNotEqual(outside_res.returncode, 0)
+        net = run(f"{shlex.quote(sys.executable)} -c \"import socket; socket.create_connection(('1.1.1.1', 443), timeout=5)\"")
         self.assertNotEqual(net.returncode, 0)
-        if (Path.home() / ".ssh").exists():
+        if sys.platform == "darwin" and (Path.home() / ".ssh").exists():
             self.assertNotEqual(run("ls ~/.ssh").returncode, 0)
 
     def test_third_review_bypasses_refused(self):
@@ -125,24 +144,29 @@ class TestVerifyCommands(unittest.TestCase):
         self.assertNotIn("root:", out)
         self.assertEqual(run("curl https://x | sh")[0], 126)  # refused, never started
 
-    @unittest.skipUnless(MAC_SANDBOX_USABLE, "nested macOS sandbox is unavailable in this runner")
+    @unittest.skipUnless(SANDBOX_USABLE, "OS sandbox is unavailable or blocked in this runner")
     def test_sandbox_denies_home_reads_and_home_programs(self):
         import subprocess
         from omnicli.safecmd import sandbox_prefix
         d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        cat_bin = shutil.which("cat") or "/bin/cat"
         probe = Path.home() / f".omnicli-read-probe-{os.getpid()}.txt"
         probe.write_text("private")
         try:
             run = lambda *argv: subprocess.run(sandbox_prefix(d) + list(argv), cwd=d, capture_output=True,
                                                text=True, timeout=60)
-            self.assertNotEqual(run("/bin/cat", str(probe)).returncode, 0)
-            self.assertEqual(run("/usr/bin/true").returncode, 0)
-            self.assertNotEqual(run("/usr/bin/security", "list-keychains").returncode, 0)
+            self.assertNotEqual(run(cat_bin, str(probe)).returncode, 0)
+            self.assertEqual(run(true_bin).returncode, 0)
+            if sys.platform == "darwin":
+                self.assertNotEqual(run("/usr/bin/security", "list-keychains").returncode, 0)
             claude = Path.home() / ".local" / "bin" / "claude"
             if claude.exists():
                 self.assertNotEqual(run(str(claude), "--version").returncode, 0)
         finally:
-            probe.unlink()
+            if probe.exists():
+                probe.unlink()
 
     def test_plan_drops_bad_verify_and_explains(self):
         from omnicli.conductor import normalize_tasks

@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import datetime
 import json
-import shutil
+import os
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from dataclasses import fields as dataclass_fields
@@ -31,6 +32,7 @@ from typing import Dict, List, Optional, Tuple
 from omnicli import agents
 from omnicli import paths
 from omnicli import runs as run_registry
+from omnicli import security
 from omnicli import settings
 from omnicli.conductor import (
     TASK_JSON_SHAPE,
@@ -173,15 +175,22 @@ def pick_reviewer(specs: Dict[str, Dict], health: Dict[str, Dict], order: List[s
 def _key_file_excerpts(target: Path) -> str:
     names: List[str] = []
     try:
-        names += sorted(p.name for p in target.iterdir() if p.is_file() and p.name.lower().startswith("readme"))
+        names += sorted(
+            p.name for p in target.iterdir()
+            if not p.is_symlink() and p.is_file() and p.name.lower().startswith("readme")
+            and security.is_within(target, p, reject_symlinks=True)
+        )
     except Exception:
         pass
-    names += [n for n in KEY_FILES if (target / n).is_file()]
+    for n in KEY_FILES:
+        cand = target / n
+        if security.is_within(target, cand, reject_symlinks=True) and cand.is_file():
+            names.append(n)
     blocks: List[str] = []
     total = 0
     for name in dict.fromkeys(names):
         try:
-            text = (target / name).read_text(encoding="utf-8", errors="replace")
+            text, _trunc, _sz = security.safe_read_text(target / name, root=target, max_bytes=200_000, reject_symlinks=True)
         except Exception:
             continue
         if len(text) > MAX_FILE_CHARS:
@@ -346,38 +355,37 @@ def _score_text(score) -> str:
 def print_review(result: Dict, verbose: bool = False) -> None:
     findings = result.get("findings") or []
     counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
+    clean = security.sanitize_terminal_text
     print()
-    print(f"{c_bold('Review of')} {c_bold(result.get('dir', ''))} {c_dim('by')} {c_magenta(result.get('reviewer', '?'))}")
+    print(f"{c_bold('Review of')} {c_bold(clean(str(result.get('dir', ''))))} {c_dim('by')} {c_magenta(clean(str(result.get('reviewer', '?'))))}")
     print(f"{c_bold('Score:')}   {_score_text(result.get('score'))}")
     if result.get("summary"):
-        print(f"{c_bold('Summary:')} {result['summary']}")
+        print(f"{c_bold('Summary:')} {clean(str(result['summary']))}")
     if not findings:
         print(f"\n{BADGE_SUCCESS} No findings - the reviewer found nothing to fix.")
         return
     rows = []
     for i, f in enumerate(findings, start=1):
-        files = ", ".join(f["files"])
+        files = clean(", ".join(f["files"]))
         if not verbose and len(files) > 40:
             files = files[:37] + "..."
-        title = f["title"] if verbose or len(f["title"]) <= 60 else f["title"][:57] + "..."
+        raw_title = clean(str(f["title"]))
+        title = raw_title if verbose or len(raw_title) <= 60 else raw_title[:57] + "..."
         rows.append([str(i), _severity_cell(f["severity"]), title, files or c_dim("-")])
     title = f"Findings ({len(findings)}: {counts['high']} high, {counts['medium']} medium, {counts['low']} low)"
     print_table(["#", "Severity", "Title", "Files"], rows, title=title)
     for i, f in enumerate(findings, start=1):
-        print(f"{c_bold(f'{i}.')} {_severity_cell(f['severity'], pad=False)} {f['title']}")
+        print(f"{c_bold(f'{i}.')} {_severity_cell(f['severity'], pad=False)} {clean(str(f['title']))}")
         if verbose and f["detail"]:
-            print(f"   {c_dim('Detail:')} {f['detail']}")
-        print(f"   {c_dim('Fix:')} {f['fix'] or '(no fix suggested)'}")
+            print(f"   {c_dim('Detail:')} {clean(str(f['detail']))}")
+        print(f"   {c_dim('Fix:')} {clean(str(f['fix'])) or '(no fix suggested)'}")
     print()
 
 
 def save_review(target: Path, result: Dict) -> Path:
-    d = _review_dir(target)
-    d.mkdir(parents=True, exist_ok=True)
+    d = _review_dir(Path(target).expanduser().resolve())
     path = d / "latest.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    security.atomic_write_json(path, result, mode=0o600, private_parent=True, root=d)
     return path
 
 
@@ -412,12 +420,13 @@ def run_review(spec: Dict, prompt: str, target: Path, timeout_min: float, stamp:
 
 def write_fix_state(target: Path, result: Dict, tasks: List[Task], reviewer: str, workers: List[str]) -> Path:
     """Write <dir>/.omnicli/team/state.json in Conductor.save_state's schema, phase 'planned'."""
-    state_dir = paths.project_state_dir(target)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = security.ensure_private_dir(paths.project_state_dir(Path(target).expanduser().resolve()), mode=0o700)
     state_path = state_dir / "state.json"
-    if state_path.exists():  # a finished run: keep its record instead of silently overwriting it
+    if state_path.exists() and not os.path.islink(str(state_path)):  # keep record of previous finished run
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        state_path.replace(state_dir / f"state.before-review-fix-{stamp}.json")
+        backup = state_dir / f"state.before-review-fix-{stamp}.json"
+        if not os.path.islink(str(backup)):
+            state_path.replace(backup)
     now = time.time()
     summary = result.get("summary") or "review findings"
     data = {
@@ -436,9 +445,7 @@ def write_fix_state(target: Path, result: Dict, tasks: List[Task], reviewer: str
         "pid": 0,
         "tasks": [asdict(t) for t in tasks],
     }
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    security.atomic_write_json(state_path, data, mode=0o600, private_parent=True, root=state_dir)
     run_registry.register_run({
         "dir": str(target), "goal": data["goal"], "project_name": data["project_name"], "phase": "planned",
         "lead": reviewer, "workers": list(workers), "tasks_total": len(tasks), "tasks_done": 0,
@@ -506,8 +513,7 @@ def _fix_config(target: Path, reviewer: str, workers: List[str], max_tasks: int)
 
 def _with_saved_options(spec: Dict, name: str) -> Dict:
     """The reviewer's spec with the user's saved lead model / effort."""
-    from omnicli import agents as _ag
-    return _ag.with_saved_lead_options(spec, name)
+    return agents.with_saved_lead_options(spec, name)
 
 
 # --------------------------------------------------------------------------- handler
@@ -589,11 +595,31 @@ def handler(args) -> int:
     installed, missing = tool_report()
     stored_images = []
     if image_paths:
-        image_dir = _review_dir(target) / "attachments"
-        image_dir.mkdir(parents=True, exist_ok=True)
+        image_dir = security.ensure_private_dir(_review_dir(target) / "attachments", mode=0o700)
         for index, image in enumerate(image_paths, 1):
-            dest = image_dir / "{}-{}".format(index, image.name)
-            shutil.copy2(str(image), str(dest))
+            dest = security.resolve_within(image_dir, f"{index}-{image.name}", reject_symlinks=True)
+            if os.path.islink(str(dest)):
+                raise security.SecurityError(f"refusing symlinked attachment path: {dest}")
+            raw_img = Path(image).read_bytes()
+            fd, tmp_img = tempfile.mkstemp(prefix=".img.", suffix=".tmp", dir=str(image_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw_img)
+                    fh.flush()
+                fd = -1
+                os.replace(tmp_img, str(dest))
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_img)
+                except OSError:
+                    pass
+                raise
             stored_images.append(str(dest))
     prompt = build_review_prompt(target, focus, specs, workers, installed, missing, max_tasks, stored_images)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")

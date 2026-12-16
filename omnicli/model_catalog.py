@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from omnicli import paths
+from omnicli import paths, security
 
 CACHE_TTL_SEC = 24 * 3600
 CLAUDE_ALIASES = [
@@ -37,15 +37,15 @@ def _cache_path() -> Path:
 
 def _load_cache() -> Dict:
     try:
-        return json.loads(_cache_path().read_text(encoding="utf-8"))
+        text, _t, _s = security.safe_read_text(_cache_path(), max_bytes=1_000_000, reject_symlinks=True)
+        return json.loads(text)
     except Exception:
         return {}
 
 
 def _save_cache(cache: Dict) -> None:
     try:
-        _cache_path().parent.mkdir(parents=True, exist_ok=True)
-        _cache_path().write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        security.atomic_write_json(_cache_path(), cache, mode=0o600, private_parent=True)
     except Exception:
         pass
 

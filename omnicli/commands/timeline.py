@@ -73,14 +73,17 @@ def handler(args):
     if getattr(args, "diff", False):
         directory = Path(rec["dir"])
         for task in state.get("tasks", []):
+            from omnicli import security
             from omnicli.gitutil import safe_rev
             commit = safe_rev(task.get("commit"))
             if not commit:  # missing, or not a plain commit id (never pass state values to git as options)
                 continue
-            result = subprocess.run(["git", "show", "--format=fuller", "--stat", "--patch", "--end-of-options", commit],
-                                    cwd=str(directory), capture_output=True, text=True)
+            result = subprocess.run(
+                security.safe_git_argv("show", "--format=fuller", "--stat", "--patch", "--end-of-options", commit),
+                cwd=str(directory), env=security.safe_git_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
             if result.returncode == 0:
-                print("\n" + result.stdout)
+                print("\n" + security.sanitize_terminal_text(result.stdout))
             else:
                 print("{}: checkpoint {} is unavailable in this project".format(task.get("id", "?"), commit))
     return 0

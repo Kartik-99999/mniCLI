@@ -1,7 +1,8 @@
 /* OmniCLI Office - page chrome. Scenes inject their own styles via OmniOffice.css(). */
 :root {
-  --ink: #243040; --muted: #6b7686; --paper: #fffdf8; --line: #e5dccd; --accent: #2f7d5b;
+  --ink: #243040; --muted: #535e6e; --paper: #fffdf8; --line: #e5dccd; --accent: #2f7d5b;
   --working: #2f9e6f; --reviewing: #8a63d2; --waiting: #e0a23b; --free: #8a97a8; --blocked: #d4614f;
+  --working-ink: #1e6f4b; --reviewing-ink: #6440a8; --waiting-ink: #8f5700; --free-ink: #515c6b; --blocked-ink: #b23a29;
   color-scheme: light;
 }
 * { box-sizing: border-box; }
@@ -10,34 +11,66 @@ body {
   font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 header { padding: 18px clamp(16px, 4vw, 48px) 10px; background: var(--paper); border-bottom: 1px solid var(--line); }
+header .brand, header #goal { max-width: 1240px; margin-left: auto; margin-right: auto; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .logo { font-size: 28px; }
 h1 { margin: 0; font-size: 21px; }
 #project { color: var(--muted); }
-#goal { margin: 8px 0 0; max-width: 1000px; color: #4f5d70; font-size: 14px; }
-.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px clamp(16px, 4vw, 48px); }
-.pill { background: var(--paper); border: 1px solid var(--line); border-radius: 99px; padding: 5px 12px; font-size: 13px; }
-.pill.live { color: var(--accent); font-weight: 700; }
-.pill select { margin-left: 4px; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 700; }
+#goal { margin-top: 8px; margin-bottom: 0; color: #3f4d60; font-size: 14px; }
+#goal:empty { display: none; }
+.bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-width: 1240px; margin: 0 auto; padding: 12px clamp(12px, 3vw, 40px);
+}
+.pill {
+  background: var(--paper); border: 1px solid var(--line); border-radius: 99px;
+  padding: 5px 12px; font-size: 13px; color: var(--ink);
+}
+.pill:empty { display: none; }
+.pill.live { color: var(--working-ink); border-color: #a9d9c0; font-weight: 700; }
+.pill.is-done { color: var(--working-ink); border-color: #93cfa9; background: #eefaf3; font-weight: 700; }
+.pill.is-warn { color: var(--waiting-ink); border-color: #e4c17a; background: #fff9eb; font-weight: 700; }
+.pill.is-bad { color: var(--blocked-ink); border-color: #e5a399; background: #fdecea; font-weight: 700; }
+.pill select { margin-left: 4px; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 700; cursor: pointer; }
+.ctrl-btn { font: inherit; font-weight: 600; cursor: pointer; }
+.ctrl-btn[aria-pressed="true"] { background: #fff9eb; border-color: #d4a64a; color: var(--waiting-ink); }
+.pill select:focus-visible, .ctrl-btn:focus-visible, .roster summary:focus-visible, .banner-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px;
+}
+.banner {
+  max-width: 1240px; margin: 0 auto 12px; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid #d4a64a; background: #fff6e0; color: var(--ink); font-size: 13.5px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+.banner[hidden] { display: none; }
+.banner.is-bad { border-color: var(--blocked-ink); background: #fdecea; }
+.banner-btn {
+  border: 1px solid currentColor; background: var(--paper); color: var(--ink);
+  border-radius: 99px; padding: 4px 12px; font: inherit; font-size: 12.5px; font-weight: 700; cursor: pointer;
+}
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-left: auto; font-size: 12px; color: var(--muted); }
 .legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 50%; background: var(--c); }
-.stage-wrap { margin: 0 clamp(8px, 3vw, 40px); border-radius: 16px; overflow: hidden; border: 1px solid #d9cdb8;
-  box-shadow: 0 12px 30px #4a37201f; background: #efe6d6; }
+.stage-wrap {
+  max-width: 1240px; margin: 0 auto; border-radius: 16px; overflow: hidden;
+  border: 1px solid #d9cdb8; box-shadow: 0 12px 30px #4a37201f; background: #efe6d6;
+}
 .stage { position: relative; width: 100%; aspect-ratio: 1000 / 560; }
 .stage > svg { display: block; width: 100%; height: 100%; }
-.roster-wrap { margin: 18px clamp(8px, 3vw, 40px) 8px; }
-.roster-wrap h2 { margin: 0 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: #7a6a52; }
+main { padding: 0 clamp(8px, 3vw, 40px); }
+.roster-wrap { max-width: 1240px; margin: 18px auto 8px; }
+.roster-wrap h2 { margin: 0 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: #5d4f3b; }
 .roster { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
 .roster li { background: var(--paper); border: 1px solid var(--line); border-left: 4px solid var(--c, var(--free));
   border-radius: 10px; padding: 9px 12px; font-size: 13px; overflow-wrap: anywhere; }
 .roster .who { display: flex; justify-content: space-between; gap: 8px; font-weight: 700; }
-.roster .pose { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--c, var(--free)); }
+.roster .pose { font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--c-ink, var(--free-ink)); font-weight: 700; }
 .roster .meta { color: var(--muted); }
-.roster details { margin-top: 4px; color: #2f6f52; }
-.roster summary { cursor: pointer; color: var(--muted); }
+.roster details { margin-top: 4px; color: var(--working-ink); }
+.roster summary { cursor: pointer; color: var(--muted); border-radius: 4px; padding: 2px 4px; margin: -2px -4px; }
 .empty { padding: 40px; text-align: center; color: var(--muted); }
 footer { padding: 14px 20px 22px; text-align: center; color: var(--muted); font-size: 12px; }
+footer code { background: #e7dfd0; color: var(--ink); padding: 1px 5px; border-radius: 4px; }
 
 /* ---- shared character rig (OmniOffice.person) ---------------------------------------- */
 .person .p-limb { transform-box: fill-box; transform-origin: 50% 0%; }
@@ -60,7 +93,13 @@ footer { padding: 14px 20px 22px; text-align: center; color: var(--muted); font-
 .oo-bubble rect { fill: #fff; stroke: #00000022; }
 .oo-bubble text { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #243040; }
 
-@media (max-width: 640px) { .legend { margin-left: 0; } }
+@media (max-width: 640px) {
+  .bar { padding: 10px 4px; }
+  .pill, .ctrl-btn { min-height: 36px; display: inline-flex; align-items: center; }
+  .pill select { min-height: 32px; }
+  .stage-wrap { border-radius: 10px; }
+  .legend { margin-left: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }

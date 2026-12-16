@@ -54,10 +54,13 @@ class Base(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp(prefix="omni-home-"))
         self._old = os.environ.get("OMNICLI_HOME")
         os.environ["OMNICLI_HOME"] = str(self.home)
+        self._home_patch = mock.patch("pathlib.Path.home", return_value=self.home)
+        self._home_patch.start()
         self.bindir = Path(tempfile.mkdtemp(prefix="fakebins-"))
         self.out = []
 
     def tearDown(self):
+        self._home_patch.stop()
         os.environ["OMNICLI_HOME"] = self._old or ""
 
     def fake_bin(self, name):
