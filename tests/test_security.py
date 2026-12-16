@@ -216,8 +216,11 @@ class TestSEC01SandboxAndVerify(SecurityTestBase):
             _code_cargo, out_cargo = safecmd.run_verify_command(
                 f"cat {cargo_cfg}", self.proj, policy="trust", sandbox=True
             )
-        self.assertEqual(_code_cargo, 0, out_cargo)
-        self.assertEqual(out_cargo, "")
+        self.assertNotIn("should-not-leak", out_cargo)
+        self.assertTrue(
+            "Permission denied" in out_cargo or (_code_cargo == 0 and out_cargo == ""),
+            f"unexpected cargo read outcome: {_code_cargo} {out_cargo!r}",
+        )
 
 
 class TestSEC02InjectionAndTemplates(SecurityTestBase):

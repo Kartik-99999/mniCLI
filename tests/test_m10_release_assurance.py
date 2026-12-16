@@ -233,13 +233,12 @@ class TestM10SecurityRedactionAndGit(_M10Base):
         self.assertIsNone(agents.resolve_bin({"bin": "."}))
 
         # resolve_add_dirs rejects subdirs of ~/.config and ~/.docker
-        fake_home = self.tmp / "userhome"
+        fake_home = (self.tmp / "userhome").resolve()
         cfg_sub = fake_home / ".config" / "gh"
         cfg_sub.mkdir(parents=True)
-        with mock.patch("omnicli.conductor_tasks.os.path.realpath", side_effect=lambda s: str(fake_home) if s == str(Path.home()) else os.path.abspath(s)):
-            with mock.patch("pathlib.Path.home", return_value=fake_home):
-                with self.assertRaises(ValueError):
-                    resolve_add_dirs([str(cfg_sub)])
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            with self.assertRaises(ValueError):
+                resolve_add_dirs([str(cfg_sub)])
 
         # _doctor_checks validates agent overrides without crashing on non-string bin
         paths.agents_config_path().parent.mkdir(parents=True, exist_ok=True)
