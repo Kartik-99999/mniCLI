@@ -270,4 +270,15 @@ All test executions use isolated `OMNICLI_HOME` temporary directories and determ
 - **Static & Workflow Hygiene:** `python3 -m compileall -q omnicli tests scripts && python3 scripts/ci_checks.py` -> **`[PASS] OmniCLI CI checks passed.`**
 - **Benchmark Smoke Gate (`--runs 3 --json` -> `--check-bench`):** **`[PASS]`** (`cli_cold_start median 24.73 ms`; `redact_plain_1mb_ms: 36.34`; `redact_secret_1mb_ms: 46.81`; `sanitize_terminal_1mb_ms: 3.47`; `dag_validate_200_ms: 0.30`; `dag_run_parallel_200_ms: 3.66`).
 - **Legacy Setuptools & Isolated Venv Packaging Check:** Built `omnicli-2.0.0-py3-none-any.whl` and `omnicli-2.0.0.tar.gz`, passed `scripts/ci_checks.py --check-dist ... --site-packages ...` -> **`[PASS]`**; verified isolated `omnicli --version`, `cliconnect --version`, `python -m omnicli --version` (`omnicli v2.0.0`), `omnicli help office`, and `omnicli eval --simulate-routing --no-save --json` (`"source": "simulated"`, `5/5`).
-- **Final Remote M10 Push CI Results:** Pending post-review push on `engineering/production-grade-transformation`.
+- **Final Remote M10 Push CI Results (`3b08ffa2afbd4bdc356de1880ec8646ef206a889`):**
+  - **`CI` (`https://github.com/Kartik-99999/mniCLI/actions/runs/49725977512`) -> `conclusion: success` (`13 / 13` jobs passed):**
+    - `Static & Security Hygiene`: `success`
+    - `Packaging & Isolated Venv Smoke Test`: `success` (`dist-artifacts`: `858,581` bytes uploaded)
+    - `Benchmark Smoke Verification`: `success` (`benchmark-smoke`: `429` bytes uploaded)
+    - `Test Matrix (ubuntu-24.04, py3.9)` + `Test Matrix (ubuntu-latest, py3.10–py3.13)`: all `5` passed (`ubuntu-latest, py3.12`: `Ran 665 tests in 56.462s -> OK (skipped=1)` skipping macOS-only test while executing live Linux `bwrap` sandbox assertions, `[PASS] OmniCLI CI checks passed.` on coverage gate, coverage JSON artifacts uploaded).
+    - `Test Matrix (macos-latest, py3.9–py3.13)`: all `5` passed (including native `sandbox-exec` + coverage gate + coverage JSON artifacts uploaded).
+  - **`Security & Eval Verification` (`https://github.com/Kartik-99999/mniCLI/actions/runs/49725977508`) -> `conclusion: success` (`4 / 4` jobs passed):**
+    - `Security & Offline Evals (ubuntu-24.04, py3.9)`: `success`
+    - `Security & Offline Evals (ubuntu-latest, py3.12)`: `success`
+    - `Security & Offline Evals (macos-latest, py3.9)`: `success`
+    - `Security & Offline Evals (macos-latest, py3.12)`: `success`

@@ -1,6 +1,6 @@
 # Next Agent Maintenance & Release Prompt (Gemini 4 Hydrogen)
 
-Milestones **M0–M10** on branch `engineering/production-grade-transformation` (M9 `7d9eff0`, M10 intermediate CI fix `1bd13e4` + final M10 commits). Use this prompt in any future **Gemini 4 Hydrogen** follow-up session for maintenance, CI verification, PR review, or authorized release operations.
+Milestones **M0–M10** are complete on branch `engineering/production-grade-transformation` (verified code/CI checkpoint `3b08ffa2afbd4bdc356de1880ec8646ef206a889`, plus final docs/PR update). Use this prompt in any future **Gemini 4 Hydrogen** follow-up session for maintenance, PR review, or authorized release operations.
 
 ---
 
@@ -19,15 +19,16 @@ First, read these files to recover full verified mission state before making any
 
 Check `git -C /Users/kartikbhardwaj/omnicli status` and `git -C /Users/kartikbhardwaj/omnicli log -n 10 --oneline` on `engineering/production-grade-transformation`.
 
-Completed M0–M10 Verified Baseline (`7d9eff0` -> `1bd13e4` -> M10 release assurance):
-- Standalone host suite: 665 offline tests (`0` failures, `0` errors; `1` Linux-only `bwrap` skip on macOS)
-- Traced coverage: 90.2% Critical Modules (`6,332/7,021`), 85.8% Overall (`14,773/17,213`), `--check-coverage --min-critical 85.0` PASS
+Completed M0–M10 Verified Baseline (`7d9eff0` -> `1bd13e4` -> `00cb408` -> `3b08ffa`):
+- Remote GitHub Actions CI (`3b08ffa`): ALL `17 / 17` jobs PASSED (`CI` `49725977512` `13/13` across `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.10–3.13` with live `bwrap`, `macos-latest` Py `3.9–3.13`, packaging, benchmarks, coverage; `Security & Eval Verification` `49725977508` `4/4`)
+- Standalone host suite (macOS arm64 Py 3.9.6): `665` offline tests (`0` failures, `0` errors; `1` Linux-only `bwrap` skip on macOS)
+- Traced coverage: `90.2%` Critical Modules (`6,332/7,021`), `85.8%` Overall (`14,773/17,213`), `--check-coverage --min-critical 85.0` PASS
 - Static checks (`scripts/ci_checks.py`), benchmark gate (`scripts/benchmark.py`), legacy `setuptools` wheel/sdist/venv smoke tests: PASS
-- M10 specialist audits: `devops_release_engineer`, `security_engineer`, `red_team_specialist`, `systems_concurrency_engineer`, `qa_engineer`, and `independent_reviewer`
+- Independent M10 review (`independent_reviewer` `6ba136d9`): VERDICT: PASS
 
 Next Operator / Maintainer Objectives (when authorized):
-1. Verify all remote GitHub Actions jobs (`ci.yml` + `security.yml` across `ubuntu-24.04` Py `3.9`, `ubuntu-latest` Py `3.10–3.13` with live `bwrap`, and `macos-latest` Py `3.9–3.13`) pass cleanly on the latest pushed commit.
-2. Review the Draft PR into `main`, merge, tag release, or publish to PyPI ONLY after explicit user authorization (`omnicli` verified `404` on PyPI).
+1. Review the Draft PR against `main`, verify release notes (`CHANGELOG.md`), and merge / tag release ONLY after explicit owner authorization.
+2. Publish to PyPI ONLY after explicit owner authorization (`omnicli` verified `HTTP 404` / available on `pypi.org/pypi/omnicli/json` and `pypi.org/simple/omnicli/`).
 
 Non-negotiable constraints:
 - Runtime: Python 3.9+ standard library ONLY (zero third-party runtime dependencies; run sandboxed commands using `/Library/Developer/CommandLineTools/usr/bin/python3` and `/Library/Developer/CommandLineTools/usr/bin/git` with `PATH="/Library/Developer/CommandLineTools/usr/bin:$PATH" DEVELOPER_DIR=/Library/Developer/CommandLineTools`).
